@@ -1,0 +1,17 @@
+/*
+
+    EXAMPLE LIBRARY
+
+*/
+use std/io
+
+//Deprecated tip:"Use 'std/io' with 'io.sendln'."
+void println(...msg) {
+    if (msg > 0) {
+        for (any i in msg) {
+            io.sendln(i)
+        }
+    } else {
+        io.sendln("")
+    }
+}

@@ -1,0 +1,514 @@
+/* ------------------------------------
+                std/strings
+    ---------------------------------
+      SPDX-License-Identifier: MIT
+      Copyrights (c) 2026 iamtowvee
+  ------------------------------------- */
+
+new VoidCasingError{} inherit Error
+
+new VoidMeasurementError{} inherit Error 
+new VoidLengthMeasurementError{} inherit VoidMeasurementError
+new VoidBytesMeasurementError{} inherit VoidMeasurementError
+
+new VoidActionsError{} inherit Error
+new VoidConcatError{} inherit VoidActionsError
+
+new VoidLowerizeError{} inherit VoidCasingError
+new VoidUpperizeError{} inherit VoidCasingError
+new VoidCapitalizeError{} inherit VoidCasingError
+
+new VoidSearchError{} inherit Error
+new VoidHasError{} inherit VoidSearchError
+new VoidStartWithError{} inherit VoidSearchError
+new VoidEndWithError{} inherit VoidSearchError
+
+new VoidSliceError{} inherit VoidMeasurementError
+new OutOfRangeSliceError{} inherit Error
+new EmptySeparatorError{} inherit Error
+new VoidCrashError{} inherit VoidMeasurementError
+
+includeC ~~~
+// UTF-8: кодирование codepoint в буфер
+// Возвращает длину в байтах
+int __sk__utf8__encode(unsigned int cp, char *out) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+// Приведение одного codepoint к верхнему регистру
+unsigned int __sk__utf8__to_upper(unsigned int cp) {
+    if (cp < 0x80) return (unsigned int)toupper((int)cp);
+    if (cp >= 0x430 && cp <= 0x44F) return cp - 0x20;
+    if (cp == 0x451) return 0x401;
+    if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7) return cp - 0x20;
+    if (cp == 0xFF) return 0x178;
+    if (cp >= 0x3B1 && cp <= 0x3C9 && cp != 0x3C2) return cp - 0x20;
+    if (cp == 0x3C2) return 0x3A3;
+    return cp;
+}
+
+// Приведение одного codepoint к нижнему регистру
+unsigned int __sk__utf8__to_lower(unsigned int cp) {
+    if (cp < 0x80) return (unsigned int)tolower((int)cp);
+    if (cp >= 0x410 && cp <= 0x42F) return cp + 0x20;
+    if (cp == 0x401) return 0x451;
+    if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) return cp + 0x20;
+    if (cp == 0x178) return 0xFF;
+    if (cp >= 0x391 && cp <= 0x3A9) return cp + 0x20;
+    return cp;
+}
+
+// Общая функция изменения регистра
+char* __sk__utf8__change_case(const char *src, int mode) {
+    size_t src_len = strlen(src);
+    char *out = malloc(src_len * 4 + 1);
+    if (!out) return NULL;
+
+    size_t i = 0, o = 0;
+    int word_start = 1;
+
+    while (src[i]) {
+        int char_len = 0;
+        unsigned int cp = __sk__utf8__decode(&src[i], &char_len);
+
+        unsigned int new_cp = cp;
+        switch (mode) {
+            case 0: new_cp = __sk__utf8__to_lower(cp); break;
+            case 1: new_cp = __sk__utf8__to_upper(cp); break;
+            case 2:
+                if (word_start) new_cp = __sk__utf8__to_upper(cp);
+                else new_cp = __sk__utf8__to_lower(cp);
+                word_start = (cp == ' ' || cp == '\t' || cp == '\n' ||
+                              cp == '\r' || cp == '.' || cp == ',' ||
+                              cp == '!' || cp == '?' || cp == ';' ||
+                              cp == ':' || cp == '-' || cp == '(' ||
+                              cp == ')' || cp == '[' || cp == ']');
+                break;
+        }
+
+        o += __sk__utf8__encode(new_cp, &out[o]);
+        i += char_len;
+    }
+
+    out[o] = '\0';
+    return out;
+}
+
+// Поиск подстроки (байтовый, но для UTF-8 корректный,
+// т.к. границы codepoint в UTF-8 не пересекаются)
+int __sk__str_find(const char *haystack, const char *needle) {
+    const char *p = strstr(haystack, needle);
+    if (!p) return -1;
+    return (int)(p - haystack);
+}
+~~~
+
+/* === Length === */
+
+int len(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidLengthMeasurementError* err = malloc(sizeof(VoidLengthMeasurementError));
+        err->__type = "Error.VoidMeasurementError.VoidLengthMeasurementError";
+        err->msg = sk_string_new("Cannot get length 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 162, 5);
+    }
+    size_t len = __sk__utf8__strlen(line.value);
+    int n = (len > INT_MAX) ? -1 : (int)len;
+    return sk_int_new(n);
+  ~~~
+  return 0
+}
+
+int bytes(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidBytesMeasurementError* err = malloc(sizeof(VoidBytesMeasurementError));
+        err->__type = "Error.VoidMeasurementError.VoidBytesMeasurementError";
+        err->msg = sk_string_new("Cannot get byte length 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 174, 5);
+    }
+    return sk_int_new((int)strlen(line.value));
+  ~~~
+  return 0
+}
+
+string concat(string a, string b) {
+  includeC ~~~
+    if (a.__is_null || b.__is_null) {
+        VoidConcatError* err = malloc(sizeof(VoidConcatError));
+        err->__type = "Error.VoidActionsError.VoidConcatError";
+        err->msg = sk_string_new("Cannot concatenate 'null' with string or 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 186, 5);
+    }
+    return sk_string_concat(a, b);
+  ~~~
+  return ""
+}
+
+string toLowerCase(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidLowerizeError* err = malloc(sizeof(VoidLowerizeError));
+        err->__type = "Error.VoidCasingError.VoidLowerizeError";
+        err->msg = sk_string_new("Unable to convert 'null' to lower case.");
+        sk_throw(err, "<builtin:std/strings>", 195, 5);
+    }
+    return sk_string_new_take(__sk__utf8__change_case(line.value, 0));
+  ~~~
+  return ""
+}
+
+string toUpperCase(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidUpperizeError* err = malloc(sizeof(VoidUpperizeError));
+        err->__type = "Error.VoidCasingError.VoidUpperizeError";
+        err->msg = sk_string_new("Unable to convert 'null' to UPPER CASE.");
+        sk_throw(err, "<builtin:std/strings>", 205, 5);
+    }
+    return sk_string_new_take(__sk__utf8__change_case(line.value, 1));
+  ~~~
+  return ""
+}
+
+string toCapitalCase(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidCapitalizeError* err = malloc(sizeof(VoidCapitalizeError));
+        err->__type = "Error.VoidCasingError.VoidCapitalizeError";
+        err->msg = sk_string_new("Unable to convert 'null' to Capital Case.");
+        sk_throw(err, "<builtin:std/strings>", 215, 5);
+    }
+    return sk_string_new_take(__sk__utf8__change_case(line.value, 2));
+  ~~~
+  return ""
+}
+
+/* === Search === */
+
+bool has(string line, string pattern) {
+  includeC ~~~
+    if (line.__is_null || pattern.__is_null) {
+        VoidHasError* err = malloc(sizeof(VoidHasError));
+        err->__type = "Error.VoidSearchError.VoidHasError";
+        err->msg = sk_string_new("Cannot search in 'null' string or with 'null' pattern.");
+        sk_throw(err, "<builtin:std/strings>", 230, 5);
+    }
+    return sk_bool_new(__sk__str_find(line.value, pattern.value) >= 0);
+  ~~~
+  return false
+}
+
+bool startWith(string line, string pattern) {
+  includeC ~~~
+    if (line.__is_null || pattern.__is_null) {
+        VoidStartWithError* err = malloc(sizeof(VoidStartWithError));
+        err->__type = "Error.VoidSearchError.VoidStartWithError";
+        err->msg = sk_string_new("Cannot check prefix of 'null' string or with 'null' pattern.");
+        sk_throw(err, "<builtin:std/strings>", 245, 5);
+    }
+    size_t plen = strlen(pattern.value);
+    if (plen > strlen(line.value)) return sk_bool_new(0);
+    return sk_bool_new(strncmp(line.value, pattern.value, plen) == 0);
+  ~~~
+  return false
+}
+
+bool endWith(string line, string pattern) {
+  includeC ~~~
+    if (line.__is_null || pattern.__is_null) {
+        VoidEndWithError* err = malloc(sizeof(VoidEndWithError));
+        err->__type = "Error.VoidSearchError.VoidEndWithError";
+        err->msg = sk_string_new("Cannot check suffix of 'null' string or with 'null' pattern.");
+        sk_throw(err, "<builtin:std/strings>", 260, 5);
+    }
+    size_t llen = strlen(line.value);
+    size_t plen = strlen(pattern.value);
+    if (plen > llen) return sk_bool_new(0);
+    return sk_bool_new(strcmp(line.value + llen - plen, pattern.value) == 0);
+  ~~~
+  return false
+}
+
+/* === Split === */
+
+arr[string] slice(string line, int pos) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidSliceError* err = malloc(sizeof(VoidSliceError));
+        err->__type = "Error.VoidMeasurementError.VoidSliceError";
+        err->msg = sk_string_new("Cannot slice 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 280, 5);
+    }
+
+    int total = (int)__sk__utf8__strlen(line.value);
+    if (pos.value < 0 || pos.value > total) {
+        OutOfRangeSliceError* err = malloc(sizeof(OutOfRangeSliceError));
+        err->__type = "Error.OutOfRangeSliceError";
+        err->msg = sk_string_new("Slice position out of range.");
+        sk_throw(err, "<builtin:std/strings>", 287, 5);
+    }
+
+    // Находим байтовую позицию pos-го codepoint
+    const char* s = line.value;
+    int i = 0;
+    int byte_pos = 0;
+    while (i < pos.value && s[byte_pos]) {
+        int len = 0;
+        __sk__utf8__decode(&s[byte_pos], &len);
+        byte_pos += len;
+        i++;
+    }
+
+    sk_array* arr = sk_array_new(sizeof(sk_string), 1);
+
+    // Первая часть: [0, byte_pos)
+    char* left = malloc(byte_pos + 1);
+    memcpy(left, s, byte_pos);
+    left[byte_pos] = '\0';
+    sk_string s_left = sk_string_new_take(left);
+    sk_array_push_string(arr, s_left);
+
+    // Вторая часть: [byte_pos, конец)
+    sk_string s_right = sk_string_new(s + byte_pos);
+    sk_array_push_string(arr, s_right);
+
+    return sk_arr_new(arr);
+  ~~~
+  return []
+}
+
+arr[string] crash(string line, string symbol) {
+  includeC ~~~
+    if (line.__is_null || symbol.__is_null) {
+        VoidCrashError* err = malloc(sizeof(VoidCrashError));
+        err->__type = "Error.VoidMeasurementError.VoidCrashError";
+        err->msg = sk_string_new("Cannot crash 'null' string or with 'null' symbol.");
+        sk_throw(err, "<builtin:std/strings>", 320, 5);
+    }
+    if (strlen(symbol.value) == 0) {
+        EmptySeparatorError* err = malloc(sizeof(EmptySeparatorError));
+        err->__type = "Error.EmptySeparatorError";
+        err->msg = sk_string_new("Separator cannot be empty.");
+        sk_throw(err, "<builtin:std/strings>", 326, 5);
+    }
+
+    sk_array* arr = sk_array_new(sizeof(sk_string), 1);
+
+    const char* found = strstr(line.value, symbol.value);
+    if (found == NULL) {
+        // Разделитель не найден — возвращаем [line]
+        sk_string s_all = sk_string_new(line.value);
+        sk_array_push_string(arr, s_all);
+        return sk_arr_new(arr);
+    }
+
+    // Часть перед разделителем
+    size_t part_len = (size_t)(found - line.value);
+    char* part = malloc(part_len + 1);
+    memcpy(part, line.value, part_len);
+    part[part_len] = '\0';
+    sk_string s_part = sk_string_new_take(part);
+    sk_array_push_string(arr, s_part);
+
+    // Сам разделитель
+    sk_string s_sep = sk_string_new(symbol.value);
+    sk_array_push_string(arr, s_sep);
+
+    // Весь хвост после разделителя — одной строкой
+    const char* tail = found + strlen(symbol.value);
+    if (*tail != '\0') {
+        sk_string s_tail = sk_string_new(tail);
+        sk_array_push_string(arr, s_tail);
+    }
+
+    return sk_arr_new(arr);
+  ~~~
+  return []
+}
+
+arr[string] crashAll(string line, string symbol) {
+  includeC ~~~
+    if (line.__is_null || symbol.__is_null) {
+        VoidCrashError* err = malloc(sizeof(VoidCrashError));
+        err->__type = "Error.VoidMeasurementError.VoidCrashError";
+        err->msg = sk_string_new("Cannot crash 'null' string or with 'null' symbol.");
+        sk_throw(err, "<builtin:std/strings>", 370, 5);
+    }
+    if (strlen(symbol.value) == 0) {
+        EmptySeparatorError* err = malloc(sizeof(EmptySeparatorError));
+        err->__type = "Error.EmptySeparatorError";
+        err->msg = sk_string_new("Separator cannot be empty.");
+        sk_throw(err, "<builtin:std/strings>", 376, 5);
+    }
+
+    sk_array* arr = sk_array_new(sizeof(sk_string), 1);
+
+    const char* s = line.value;
+    size_t sep_len = strlen(symbol.value);
+    const char* cur = s;
+    const char* found;
+
+    while ((found = strstr(cur, symbol.value)) != NULL) {
+        // Часть перед разделителем
+        size_t part_len = (size_t)(found - cur);
+        char* part = malloc(part_len + 1);
+        memcpy(part, cur, part_len);
+        part[part_len] = '\0';
+        sk_string s_part = sk_string_new_take(part);
+        sk_array_push_string(arr, s_part);
+
+        // Сам разделитель
+        sk_string s_sep = sk_string_new(symbol.value);
+        sk_array_push_string(arr, s_sep);
+
+        cur = found + sep_len;
+    }
+
+    // Хвост после последнего разделителя
+    if (*cur != '\0') {
+        sk_string s_tail = sk_string_new(cur);
+        sk_array_push_string(arr, s_tail);
+    }
+
+    return sk_arr_new(arr);
+  ~~~
+  return []
+}
+
+arr[string] chars(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidSliceError* err = malloc(sizeof(VoidSliceError));
+        err->__type = "Error.VoidMeasurementError.VoidSliceError";
+        err->msg = sk_string_new("Cannot split 'null' into chars.");
+        sk_throw(err, "<builtin:std/strings>", 370, 5);
+    }
+    sk_array* arr = sk_array_new(sizeof(sk_string), 1);
+    const char* s = line.value;
+    int i = 0;
+    while (s[i]) {
+        int len = 0;
+        __sk__utf8__decode(&s[i], &len);
+        char* buf = malloc(len + 1);
+        memcpy(buf, &s[i], len);
+        buf[len] = '\0';
+        sk_string c = sk_string_new_take(buf);
+        sk_array_push_string(arr, c);
+        i += len;
+    }
+    return sk_arr_new(arr);
+  ~~~
+  return []
+}
+
+string repeat(string line, int n) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidConcatError* err = malloc(sizeof(VoidConcatError));
+        err->__type = "Error.VoidActionsError.VoidConcatError";
+        err->msg = sk_string_new("Cannot repeat 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 390, 5);
+    }
+    if (n.value <= 0) return sk_string_new("");
+    size_t llen = strlen(line.value);
+    size_t total = llen * (size_t)n.value;
+    char* buf = malloc(total + 1);
+    buf[0] = '\0';
+    for (int i = 0; i < n.value; i++) {
+        memcpy(buf + i * llen, line.value, llen);
+    }
+    buf[total] = '\0';
+    return sk_string_new_take(buf);
+  ~~~
+  return ""
+}
+
+string replace(string line, string from, string to) {
+  includeC ~~~
+    if (line.__is_null || from.__is_null || to.__is_null) {
+        VoidConcatError* err = malloc(sizeof(VoidConcatError));
+        err->__type = "Error.VoidActionsError.VoidConcatError";
+        err->msg = sk_string_new("Cannot replace with 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 410, 5);
+    }
+    size_t from_len = strlen(from.value);
+    if (from_len == 0) return sk_string_new(line.value);
+
+    size_t to_len = strlen(to.value);
+    size_t line_len = strlen(line.value);
+
+    // Считаем количество вхождений
+    size_t count = 0;
+    const char* p = line.value;
+    while ((p = strstr(p, from.value)) != NULL) {
+        count++;
+        p += from_len;
+    }
+
+    if (count == 0) return sk_string_new(line.value);
+
+    size_t new_len = line_len + count * (to_len - from_len);
+    char* buf = malloc(new_len + 1);
+    char* out = buf;
+
+    const char* cur = line.value;
+    const char* found;
+    while ((found = strstr(cur, from.value)) != NULL) {
+        size_t part_len = (size_t)(found - cur);
+        memcpy(out, cur, part_len);
+        out += part_len;
+        memcpy(out, to.value, to_len);
+        out += to_len;
+        cur = found + from_len;
+    }
+    strcpy(out, cur);
+
+    return sk_string_new_take(buf);
+  ~~~
+  return ""
+}
+
+string trim(string line) {
+  includeC ~~~
+    if (line.__is_null) {
+        VoidConcatError* err = malloc(sizeof(VoidConcatError));
+        err->__type = "Error.VoidActionsError.VoidConcatError";
+        err->msg = sk_string_new("Cannot trim 'null'.");
+        sk_throw(err, "<builtin:std/strings>", 440, 5);
+    }
+    const char* s = line.value;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    size_t len = strlen(s);
+    while (len > 0) {
+        char c = s[len - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') len--;
+        else break;
+    }
+    char* buf = malloc(len + 1);
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    return sk_string_new_take(buf);
+  ~~~
+  return ""
+}

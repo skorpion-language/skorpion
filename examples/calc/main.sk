@@ -1,0 +1,33 @@
+use std/io
+use std/ref
+use std/strings &str
+
+new UnknownOp{} inherit Error
+
+void main(arr args) {
+    try {
+        int first = ref.toIntStrict(str.trim(io.input("First number: ")))
+        int second = ref.toIntStrict(str.trim(io.input("Second number: ")))
+        string op = str.trim(io.input("Operation (+, -, *, /, ^): "))
+        case (op) {
+            "+" { io.sendln(first + second); },
+            "-" { io.sendln(first - second); },
+            "*" { io.sendln(first * second); },
+            "/" {
+                if (second == 0) {
+                    io.sendln("Infinity.");
+                } else {
+                    io.sendln(first / second);
+                }
+            },
+            "^" { io.sendln(first ** second); },
+            _ { throw UnknownOp{msg: "Unknown operation"}; },
+        }
+    } catch (UnknownOp as unkop) {
+        io.sendln("Unknown operation.")
+        return
+    } catch {
+        io.sendln("Isn't number.")
+        return
+    }
+}

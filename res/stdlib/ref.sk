@@ -1,0 +1,342 @@
+/* ------------------------------------
+                std/ref
+    ---------------------------------
+      SPDX-License-Identifier: MIT
+      Copyrights (c) 2026 iamtowvee
+  ------------------------------------- */
+
+use #std/strings
+
+/* === Errors === */
+
+new RefactorError{} inherit Error
+
+new VoidRefactorError{} inherit RefactorError
+new CustomRefactorError{} inherit RefactorError
+
+new VoidToIntRefactorError{} inherit VoidRefactorError
+new VoidToBoolRefactorError{} inherit VoidRefactorError
+new VoidToFloatRefactorError{} inherit VoidRefactorError
+new VoidToDoubleRefactorError{} inherit VoidRefactorError
+new VoidToStringRefactorError{} inherit VoidRefactorError
+
+new CustomToIntRefactorError{} inherit CustomRefactorError
+new CustomToBoolRefactorError{} inherit CustomRefactorError
+new CustomToFloatRefactorError{} inherit CustomRefactorError
+new CustomToDoubleRefactorError{} inherit CustomRefactorError
+new CustomToStringRefactorError{} inherit CustomRefactorError
+
+/* === Basic === */
+
+int toInt(any value) {
+  int result = 0
+  case (type(value)) {
+    "int" {
+      result = value.to_int()
+    },
+    ("float","double") {
+      result = value.to_int()
+    },
+    "bool" {
+      if (value.to_bool()) {
+        result = 1
+      } else {
+        result = 0
+      }
+    },
+    "void" {
+      result = 0
+    },
+    "arr" {
+      arr a = value.to_arr()
+      result = a.length
+    },
+    "string" {
+      result = value.to_int()
+    },
+    _ {
+      result = 0
+    },
+  }
+  return result
+}
+
+bool toBool(any value) {
+  case (type(value)) {
+    ("int","float","double") {
+      if (value.to_double() > 0.0) {
+        return true
+      } else {
+        return false
+      }
+    },
+    "bool" {
+      return value.to_bool()
+    },
+    "void" {
+      return false
+    },
+    "arr" {
+      arr a = value.to_arr()
+      if (a.length > 0) {
+        return true
+      } else {
+        return false
+      }
+    },
+    "string" {
+      string s = value.to_string()
+      if (s.length > 0) {
+        if (s == "true") {
+          return true
+        } else {
+          return false
+        }
+      } else {
+        return false
+      }
+    },
+    _ {
+      return false
+    },
+  }
+}
+
+float toFloat(any value) {
+  float result = 0.0f
+  case (type(value)) {
+    ("int","float","double") {
+      result = value.to_float()
+    },
+    "bool" {
+      if (value.to_bool()) {
+        result = 1.0f
+      } else {
+        result = 0.0f
+      }
+    },
+    "void" {
+      result = 0.0f
+    },
+    "arr" {
+      arr a = value.to_arr()
+      result = a.length.to_float()
+    },
+    "string" {
+      result = value.to_float()
+    },
+    _ {
+      result = 0.0f
+    },
+  }
+  return result
+}
+
+double toDouble(any value) {
+  double result = 0.0
+  case (type(value)) {
+    ("int","float","double") {
+      result = value.to_double()
+    },
+    "bool" {
+      if (value.to_bool()) {
+        result = 1.0
+      } else {
+        result = 0.0
+      }
+    },
+    "void" {
+      result = 0.0
+    },
+    "arr" {
+      arr a = value.to_arr()
+      result = a.length.to_double()
+    },
+    "string" {
+      result = value.to_double()
+    },
+    _ {
+      result = 0.0
+    },
+  }
+  return result
+}
+
+string toString(any value) {
+  string result = ""
+  case (type(value)) {
+    ("int","float","double","bool") {
+      result = value.to_string()
+    },
+    "void" {
+      result = "null"
+    },
+    "arr" {
+      result = value.to_string()
+    },
+    "string" {
+      result = value.to_string()
+    },
+    _ {
+      result = ""
+    },
+  }
+  return result
+}
+
+/* === Strict === */
+
+int toIntStrict(any value) {
+  int result = 0
+  case (type(value)) {
+    "int" {
+      result = value.to_int()
+    },
+    ("float","double") {
+      result = value.to_int()
+    },
+    "bool" {
+      if (value.to_bool()) {
+        result = 1
+      } else {
+        result = 0
+      }
+    },
+    "void" {
+      throw VoidToIntRefactorError{msg: "Cannot convert 'null' to int."}
+    },
+    "arr" {
+      arr a = value.to_arr()
+      result = a.length
+    },
+    "string" {
+      result = value.to_int()
+    },
+    _ {
+      string line = "Cannot convert type '" + type(value) + "' to int."
+      throw CustomToIntRefactorError{msg: line}
+    },
+  }
+  return result
+}
+
+bool toBoolStrict(any value) {
+  case (type(value)) {
+    ("int","float","double") {
+      if (value.to_double() > 0.0) {
+        return true
+      } else {
+        return false
+      }
+    },
+    "bool" {
+      return value.to_bool()
+    },
+    "void" {
+      throw VoidToBoolRefactorError{msg: "Cannot convert 'null' to bool."}
+    },
+    "arr" {
+      arr a = value.to_arr()
+      if (a.length > 0) {
+        return true
+      } else {
+        return false
+      }
+    },
+    "string" {
+      string s = value.to_string()
+      if (s.length > 0) {
+        if (s == "true") {
+          return true
+        } else {
+          return false
+        }
+      } else {
+        return false
+      }
+    },
+    _ {
+      string line = "Cannot convert type '" + type(value) + "' to bool."
+      throw CustomToBoolRefactorError{msg: line}
+    },
+  }
+}
+
+float toFloatStrict(any value) {
+  case (type(value)) {
+    ("int","float","double") {
+      return value.to_float()
+    },
+    "bool" {
+      if (value.to_bool()) {
+        return 1.0f
+      } else {
+        return 0.0f
+      }
+    },
+    "void" {
+      throw VoidToFloatRefactorError{msg: "Cannot convert 'null' to float."}
+    },
+    "arr" {
+      arr a = value.to_arr()
+      return a.length.to_float()
+    },
+    "string" {
+      return value.to_float()
+    },
+    _ {
+      string line = "Cannot convert type '" + type(value) + "' to float."
+      throw CustomToFloatRefactorError{msg: line}
+    },
+  }
+}
+
+double toDoubleStrict(any value) {
+  case (type(value)) {
+    ("int","float","double") {
+      return value.to_double()
+    },
+    "bool" {
+      if (value.to_bool()) {
+        return 1.0
+      } else {
+        return 0.0
+      }
+    },
+    "void" {
+      throw VoidToDoubleRefactorError{msg: "Cannot convert 'null' to double."}
+    },
+    "arr" {
+      arr a = value.to_arr()
+      return a.length.to_double()
+    },
+    "string" {
+      return value.to_double()
+    },
+    _ {
+      string line = "Cannot convert type '" + type(value) + "' to double."
+      throw CustomToDoubleRefactorError{msg: line}
+    },
+  }
+}
+
+string toStringStrict(any value) {
+  case (type(value)) {
+    ("int","float","double","bool") {
+      return value.to_string()
+    },
+    "void" {
+      throw VoidToStringRefactorError{msg: "Cannot convert 'null' to string."}
+    },
+    "arr" {
+      return value.to_string()
+    },
+    "string" {
+      return value.to_string()
+    },
+    _ {
+      string line = "Cannot convert type '" + type(value) + "' to string."
+      throw CustomToStringRefactorError{msg: line}
+    },
+  }
+}

@@ -1,0 +1,45 @@
+/* ------------------------------------
+                std/io
+    ---------------------------------
+      SPDX-License-Identifier: MIT
+      Copyrights (c) 2026 iamtowvee
+  ------------------------------------- */
+
+string *__sk__std_io_input(string prompt = "") {
+    includeC ~~~
+        if (!prompt.__is_null) {
+            printf("%s", prompt.value);
+        }
+        char buffer[256];
+        fgets(buffer, sizeof(buffer), stdin);
+        size_t len = strlen(buffer);
+        if (len > 0 && buffer[len-1] == '\n') {
+            buffer[len-1] = '\0';
+        }
+        return sk_string_new(buffer);
+    ~~~
+    prompt = ""
+    return ""
+}
+
+void sendln(any msg) {
+    includeC ~~~
+        sk_string s = any_to_string(msg);
+        printf("%s\n", s.__is_null ? "null" : s.value);
+        free(s.value);
+        fflush(stdout);
+    ~~~
+}
+
+void sendf(any msg) {
+    includeC ~~~
+        sk_string s = any_to_string(msg);
+        printf("%s", s.__is_null ? "null" : s.value);
+        free(s.value);
+        fflush(stdout);
+    ~~~
+}
+
+string input(string prefix = "") {
+    return __sk__std_io_input(prefix)
+}
