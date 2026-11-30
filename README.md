@@ -1,7 +1,7 @@
 <p align="center">
-  <!-- <img src=".resdocs/vsce-banner.png" alt="SKORPION" width="60%">
-  <br> -->
-  <img src="https://img.shields.io/badge/LICENSE-MIT-GREEN?style=for-the-badge" alt="LICENSE"> <img src="https://img.shields.io/badge/STABLE_RELEASE-NO-RED?style=for-the-badge" alt="RELEASED">
+  <img src=".resdocs/banner.png" alt="SKORPION" width="60%">
+  <br>
+  <img src="https://img.shields.io/badge/LICENSE-MIT-green?style=for-the-badge" alt="LICENSE"> <img src="https://img.shields.io/badge/LICENSE-APACHE--2.0-orange?style=for-the-badge" alt="LICENSE"> <img src="https://img.shields.io/badge/STABLE_RELEASE-NO-red?style=for-the-badge" alt="RELEASED">
 </p>
 
 # Skorpion
