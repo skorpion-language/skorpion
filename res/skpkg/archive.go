@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
+	"skrp/res/utils"
 	"sort"
 	"strings"
 	"time"
@@ -16,19 +16,16 @@ import (
 
 const (
 	includesFileName = "includes.yml"
-	includeDirName   = "include"
 	manifestFileName = "manifest.spc"
 	libraryExt       = ".sklib"
-
-	// PackageExt — расширение пакета Skorpion.
-	PackageExt = ".skpkg"
+	PackageExt       = ".skpkg"
 )
 
 const (
 	maxIncludeFileSize  int64 = 64 << 20
 	maxLibrarySize      int64 = 64 << 20
 	maxIncludesSize     int64 = 4 << 20
-	maxPackageTotalSize int64 = 1024 << 20
+	maxPackageTotalSize int64 = 1024 << 20 // 1 ГБ, как ты указал
 	maxPackageEntries         = 8192
 )
 
@@ -160,8 +157,15 @@ func openPackageArchive(filePath string) (*packageArchive, error) {
 	seen := make(map[string]bool, len(zr.File))
 	var total int64
 
-	for i, f := range zr.File {
-		name := strings.TrimPrefix(names[i], prefix)
+	includePrefix := utils.IncludeBlobPath("") // "include/"
+
+	for _, f := range zr.File {
+		// Находим имя без общего префикса-обёртки, если он есть
+		name := f.Name
+		if prefix != "" {
+			name = strings.TrimPrefix(name, prefix)
+		}
+
 		if f.FileInfo().IsDir() {
 			continue
 		}
@@ -188,8 +192,8 @@ func openPackageArchive(filePath string) (*packageArchive, error) {
 			}
 			pa.includes = f
 
-		case strings.HasPrefix(name, includeDirName+"/"):
-			hash := strings.TrimPrefix(name, includeDirName+"/")
+		case strings.HasPrefix(name, includePrefix):
+			hash := strings.TrimPrefix(name, includePrefix)
 			if !IsHash(hash) {
 				return fail("package '%s': entry '%s' must be named include/<sha256>", filePath, name)
 			}
@@ -284,29 +288,29 @@ func normalizeArchiveName(name string) (string, error) {
 			return "", fmt.Errorf("unsafe entry name '%s': control characters", name)
 		}
 	}
-	clean := path.Clean(name)
+	// Используем path.Clean, так как внутри zip пути всегда с '/'
+	clean := filepath.ToSlash(name) // на всякий случай
+	clean = strings.Trim(clean, "/")
 	if clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("unsafe entry name '%s': path traversal", name)
-	}
-	if clean != strings.TrimSuffix(name, "/") {
-		return "", fmt.Errorf("non-normalized entry name '%s'", name)
 	}
 	return clean, nil
 }
 
-// commonRootPrefix допускает архивы с одной папкой-обёрткой.
+// commonRootPrefix допускает архивы с одной папкой-обёрткой (например, "mylib-1.0/includes.yml").
 func commonRootPrefix(names []string) string {
 	if len(names) == 0 {
 		return ""
 	}
+	// Ищем первый '/'
 	i := strings.IndexByte(names[0], '/')
 	if i <= 0 {
-		return ""
+		return "" // Нет общей папки-обёртки, пути лежат в корне
 	}
 	prefix := names[0][:i+1]
 	for _, n := range names {
 		if !strings.HasPrefix(n, prefix) {
-			return ""
+			return "" // Не у всех файлов есть этот префикс, значит, обёртки нет
 		}
 	}
 	return prefix

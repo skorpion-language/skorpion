@@ -43,6 +43,7 @@ import (
 	"skrp/res/log"
 	"skrp/res/midlevel"
 	"skrp/res/skpkg"
+	"skrp/res/utils"
 	"sort"
 	"strconv"
 	"strings"
@@ -1075,7 +1076,7 @@ func buildProject() {
 		fmt.Println(cli.Colors.Success("Optimization complete"))
 	}
 
-	pipeline := backend.NewPipeline(optProg, cfg, currentSkorpionVersion)
+	pipeline := backend.NewPipeline(optProg, cfg, currentSkorpionVersion, im)
 	ir := pipeline.Process()
 	fmt.Printf(cli.Colors.Info("Generated IR with %d functions\n"), len(ir.Functions))
 
@@ -1318,7 +1319,7 @@ func buildLib(projectPath string) {
 		return
 	}
 
-	outName := fmt.Sprintf("LIBRARY-%s-%s.sklib", cfg.Name, cfg.Version)
+	outName := utils.LibraryFileName(cfg.Name, cfg.Version)
 	outPath := filepath.Join(outDir, outName)
 
 	if err := front.WriteLibrary(outPath, lib); err != nil {

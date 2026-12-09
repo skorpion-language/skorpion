@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"skrp/res/debug"
 	"skrp/res/stdlib"
+	"skrp/res/utils"
 	"strings"
 	"sync"
 )
@@ -23,6 +24,8 @@ type ImportManager struct {
 	mu            sync.Mutex
 	baseDir       string
 
+	globalAliases map[string]string
+
 	libsDir      string
 	dependencies []string
 }
@@ -33,6 +36,7 @@ func NewImportManager(baseDir string) *ImportManager {
 		loaded:        make(map[string]*LoadedModule),
 		importedFuncs: []*Function{},
 		baseDir:       baseDir,
+		globalAliases: make(map[string]string),
 	}
 }
 
@@ -88,13 +92,28 @@ func (im *ImportManager) LoadMain(path string) (*Program, error) {
 		if err != nil {
 			return nil, err
 		}
-
 		mainProg.GlobalIncludeC = appendUniqueStrings(mainProg.GlobalIncludeC, subProg.GlobalIncludeC)
 		mainProg.ErrorDecls = appendUniqueErrors(mainProg.ErrorDecls, subProg.ErrorDecls)
 
+		alias := imp.Alias
+		isGlobal := imp.All // # означает импорт без префикса (в глобальную область видимости)
+
 		for _, gv := range subProg.GlobalVars {
 			if gv.IsExport {
-				mainProg.GlobalVars = appendUniqueGlobalVars(mainProg.GlobalVars, gv)
+				prefixed := *gv
+				if isGlobal {
+					// ПРИ ИМПОРТЕ С # префикс модуля НЕ добавляется
+					prefixed.Name = gv.Name
+					im.globalAliases[gv.Name] = gv.Name
+				} else {
+					// Обычный импорт: добавляем префикс модуля
+					if alias == "" {
+						alias = utils.ModuleName(imp.Path)
+					}
+					prefixed.Name = utils.GlobalVarName(utils.ModuleName(imp.Path), gv.Name)
+					im.globalAliases[utils.GlobalVarAlias(alias, gv.Name)] = prefixed.Name
+				}
+				mainProg.GlobalVars = appendUniqueGlobalVars(mainProg.GlobalVars, &prefixed)
 			}
 		}
 
@@ -116,6 +135,33 @@ func (im *ImportManager) LoadMain(path string) (*Program, error) {
 	}
 
 	return mainProg, nil
+}
+
+// GetGlobalAlias — возвращает уникальное имя глобала модуля (например, "math.PI" → "math_PI").
+func (im *ImportManager) GetGlobalAlias(fullName string) (string, bool) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	name, ok := im.globalAliases[fullName]
+	return name, ok
+}
+
+// GetGlobalVar — ищет глобал модуля по alias и имени.
+func (im *ImportManager) GetGlobalVar(alias, name string) *VarDecl {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+
+	fullName := alias + "." + name
+	if _, ok := im.globalAliases[fullName]; !ok {
+		return nil
+	}
+	for _, mod := range im.loaded {
+		for _, gv := range mod.Program.GlobalVars {
+			if gv.Name == name && gv.IsExport {
+				return gv
+			}
+		}
+	}
+	return nil
 }
 
 // loadModuleInternal — внутренняя загрузка без мьютекса.

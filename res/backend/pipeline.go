@@ -15,14 +15,16 @@ import (
 var version string
 
 type Pipeline struct {
-	Program      *front.Program
-	IR           *IRProgram
-	TempCounter  int
-	LabelCounter int
-	TryFrames    []string
-	TryDepth     int
-	cfg          *front.Config
-	LoopStack    []LoopLabels
+	Program         *front.Program
+	IR              *IRProgram
+	TempCounter     int
+	LabelCounter    int
+	TryFrames       []string
+	TryDepth        int
+	cfg             *front.Config
+	LoopStack       []LoopLabels
+	ImportManager   *front.ImportManager
+	currentFuncName string
 }
 
 type LoopLabels struct {
@@ -30,12 +32,13 @@ type LoopLabels struct {
 	End   string
 }
 
-func NewPipeline(prog *front.Program, cfg *front.Config, ver string) *Pipeline {
+func NewPipeline(prog *front.Program, cfg *front.Config, ver string, im *front.ImportManager) *Pipeline {
 	version = ver
 	return &Pipeline{
-		Program: prog,
-		IR:      &IRProgram{},
-		cfg:     cfg,
+		Program:       prog,
+		IR:            NewIRProgram(cfg),
+		cfg:           cfg,
+		ImportManager: im,
 	}
 }
 
@@ -43,10 +46,9 @@ func (p *Pipeline) Process() *IRProgram {
 	p.IR.Config = p.cfg
 
 	for _, code := range p.Program.GlobalIncludeC {
+		p.IR.GlobalIncludeC += code + "\n\n"
 		p.IR.InlineC += code + "\n\n"
 	}
-
-	p.IR.CFunctionOwnership = make(map[string]bool)
 	p.analyzeAllCFunctions()
 
 	for _, g := range p.Program.GlobalVars {
@@ -465,9 +467,12 @@ func cZeroInitForArrayElem(elemType string) string {
 // ============================================================================
 
 func (p *Pipeline) processFunction(fn *front.Function) {
+	p.TempCounter = 0 // сброс для каждой функции
+	p.currentFuncName = fn.Name
+
 	irFn := IRFunction{
 		Name:           fn.Name,
-		CName:          computeCName(fn.Name),
+		CName:          utils.CFunctionName(fn.Name),
 		ReturnType:     fn.ReturnType,
 		IsExport:       fn.IsExport,
 		IsAsync:        fn.IsAsync,
@@ -756,7 +761,7 @@ func (p *Pipeline) processDefer(d *front.DeferStmt, irFn *IRFunction) {
 
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:       OpDefer,
-		Arg1:     computeCName(targetFunc.Name),
+		Arg1:     utils.CFunctionName(targetFunc.Name),
 		Arg2:     argsStr,
 		Arg3:     strings.Join(argTypes, ","),
 		Metadata: targetFunc.ReturnType,
@@ -931,6 +936,29 @@ func (p *Pipeline) processContinue(irFn *IRFunction) {
 // ============================================================================
 
 func (p *Pipeline) processFieldAccess(fa *front.FieldAccess, irFn *IRFunction) IRValue {
+	// 1. Проверяем алиасы импортов
+	for _, imp := range p.Program.Imports {
+		alias := imp.Alias
+		if alias == "" {
+			alias = front.GetModuleName(imp.Path)
+		}
+		if alias == fa.Object {
+			fullName := alias + "." + fa.Field
+			if globalName, ok := p.ImportManager.GetGlobalAlias(fullName); ok {
+				for _, g := range p.IR.Globals {
+					if g.Name == globalName {
+						return IRValue{Type: g.Type, Var: g.Name}
+					}
+				}
+			}
+			errors.NewError("1547",
+				fmt.Sprintf("Module '%s' has no global '%s'", alias, fa.Field),
+				fa.GetLine(), fa.GetColumn(), irFn.File)
+			return IRValue{Type: "int", Var: p.zeroOf("int", irFn)}
+		}
+	}
+
+	// 2. Проверяем dict
 	if irFn.VarTypes != nil {
 		if objType, ok := irFn.VarTypes[fa.Object]; ok && objType == "dict" {
 			return p.processDictAccess(fa.Object, fa.Field, irFn)
@@ -942,30 +970,42 @@ func (p *Pipeline) processFieldAccess(fa *front.FieldAccess, irFn *IRFunction) I
 		}
 	}
 
-	fieldType := "int"
-
+	// 3. Проверяем типы ошибок
+	fieldType := ""
 	if irFn.VarTypes != nil {
 		if objType, ok := irFn.VarTypes[fa.Object]; ok {
 			if objType == "Error" {
 				if fa.Field == "msg" {
 					fieldType = "string"
+				} else {
+					errors.NewError("1548",
+						fmt.Sprintf("Error has no field '%s'", fa.Field),
+						fa.GetLine(), fa.GetColumn(), irFn.File)
+					return IRValue{Type: "int", Var: p.zeroOf("int", irFn)}
 				}
 			} else {
 				allFields := p.collectErrorFields(objType)
 				if ft, exists := allFields[fa.Field]; exists {
 					fieldType = ft
+				} else {
+					errors.NewError("1548",
+						fmt.Sprintf("Type '%s' has no field '%s'", objType, fa.Field),
+						fa.GetLine(), fa.GetColumn(), irFn.File)
+					return IRValue{Type: "int", Var: p.zeroOf("int", irFn)}
 				}
 			}
 		}
 	}
 
-	if fieldType == "int" && fa.Field == "msg" {
-		fieldType = "string"
+	if fieldType == "" {
+		errors.NewError("1549",
+			fmt.Sprintf("Cannot determine type of '%s'", fa.Object),
+			fa.GetLine(), fa.GetColumn(), irFn.File)
+		return IRValue{Type: "int", Var: p.zeroOf("int", irFn)}
 	}
 
 	result := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: fieldType, Name: result})
-
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:         OpFieldGet,
 		Result:     result,
@@ -3973,6 +4013,26 @@ func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 	case *front.ErrorInstance:
 		return n.TypeName
 	case *front.FieldAccess:
+		// 1. Проверяем алиасы импортов (m.PI → math_PI)
+		for _, imp := range p.Program.Imports {
+			alias := imp.Alias
+			if alias == "" {
+				alias = front.GetModuleName(imp.Path)
+			}
+			if alias == n.Object {
+				fullName := alias + "." + n.Field
+				if globalName, ok := p.ImportManager.GetGlobalAlias(fullName); ok {
+					for _, g := range p.IR.Globals {
+						if g.Name == globalName {
+							return g.Type
+						}
+					}
+				}
+				return "" // Глобал не найден
+			}
+		}
+
+		// 2. Проверяем локальные переменные
 		if irFn.VarTypes != nil {
 			if objType, ok := irFn.VarTypes[n.Object]; ok {
 				if objType == "dict" {
@@ -3989,18 +4049,25 @@ func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 					if n.Field == "msg" {
 						return "string"
 					}
-				} else {
-					allFields := p.collectErrorFields(objType)
-					if ft, exists := allFields[n.Field]; exists {
-						return ft
-					}
+					return "" // Другие поля Error не поддерживаются
 				}
+				allFields := p.collectErrorFields(objType)
+				if ft, exists := allFields[n.Field]; exists {
+					return ft
+				}
+				return "" // Поле не найдено
 			}
 		}
-		if n.Field == "msg" {
-			return "string"
+
+		// 3. Проверяем глобалы
+		for _, g := range p.IR.Globals {
+			if g.Name == n.Object && g.Type == "dict" {
+				return "any"
+			}
 		}
-		return "int"
+
+		// 4. Ничего не нашли
+		return ""
 	case *front.Ident:
 		if n.Name == "true" || n.Name == "false" {
 			return "bool"
@@ -4147,7 +4214,22 @@ func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 
 func (p *Pipeline) newTemp() string {
 	p.TempCounter++
-	return fmt.Sprintf("t%d", p.TempCounter)
+	uniqueName := fmt.Sprintf("t%d", p.TempCounter)
+	if p.currentFuncName != "" {
+		uniqueName = p.currentFuncName + "." + uniqueName
+	}
+
+	hash := utils.TempVarName(p.currentFuncName, p.TempCounter)
+
+	if p.IR.VarTable == nil {
+		p.IR.VarTable = make(map[string]*IRVarInfo)
+	}
+	p.IR.VarTable[hash] = &IRVarInfo{
+		Name:  uniqueName,
+		Hash:  hash,
+		Scope: p.currentFuncName,
+	}
+	return hash
 }
 
 func (p *Pipeline) newLabel() string {
@@ -4155,30 +4237,20 @@ func (p *Pipeline) newLabel() string {
 	return fmt.Sprintf("L%d", p.LabelCounter)
 }
 
-func computeCName(name string) string {
-	if name == "main" {
-		return "main"
-	}
-	if strings.HasPrefix(name, "sk_") ||
-		strings.HasPrefix(name, "any_") ||
-		strings.HasPrefix(name, "__sk__") {
+// cNameForFunc — имя C-функции для вызова.
+//
+//  1. Функция из IncludeC (реальный C) — имя не меняем.
+//  2. Skorpion-функция (своя или импортированная) — naming.CFunctionName.
+//  3. Неизвестное имя — тоже naming.CFunctionName: определение и вызов
+//     обязаны получить одинаковый результат.
+func (p *Pipeline) cNameForFunc(name string) string {
+	if _, isC := p.IR.CFunctionOwnership[name]; isC {
 		return name
 	}
-	return "__sk__" + name
-}
-
-func (p *Pipeline) cNameForFunc(name string) string {
-	for _, fn := range p.Program.Functions {
-		if fn.Name == name {
-			return computeCName(fn.Name)
-		}
+	if fn := p.findFunction(name); fn != nil {
+		return utils.CFunctionName(fn.Name)
 	}
-	for _, fn := range p.Program.AllFunctions {
-		if fn.Name == name {
-			return computeCName(fn.Name)
-		}
-	}
-	return computeCName(name)
+	return utils.CFunctionName(name)
 }
 
 // ============================================================================

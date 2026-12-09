@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"skrp/res/front"
+	"skrp/res/utils"
 )
 
 type PackOptions struct {
@@ -178,7 +179,7 @@ func Pack(opts PackOptions) (*PackResult, error) {
 		}
 	}
 
-	libFileName := cfg.Name + "-" + cfg.Version + libraryExt
+	libFileName := utils.LibraryFileName(cfg.Name, cfg.Version)
 	manifest := Includes{
 		FormatVersion: IncludesFormatVersion,
 		Library: LibraryRef{
@@ -209,7 +210,7 @@ func Pack(opts PackOptions) (*PackResult, error) {
 		{Name: libFileName, File: libPath},
 	}
 	for _, hash := range sortedKeys(blobs) {
-		sources = append(sources, archiveSource{Name: includeDirName + "/" + hash, File: blobs[hash]})
+		sources = append(sources, archiveSource{Name: "include/" + hash, File: blobs[hash]})
 	}
 
 	outDir := opts.OutputDir
@@ -218,7 +219,7 @@ func Pack(opts PackOptions) (*PackResult, error) {
 	} else if !filepath.IsAbs(outDir) {
 		outDir = filepath.Join(projectDir, filepath.FromSlash(outDir))
 	}
-	target := filepath.Join(outDir, cfg.Name+"-"+cfg.Version+PackageExt)
+	target := filepath.Join(outDir, utils.PackageFileName(cfg.Name, cfg.Version))
 
 	result := &PackResult{
 		PackagePath: target,

@@ -23,6 +23,14 @@ import "skrp/res/front"
 //   - IRFunction / IRProgram — контейнеры.
 // ============================================================================
 
+func NewIRProgram(cfg *front.Config) *IRProgram {
+	return &IRProgram{
+		Config:             cfg,
+		CFunctionOwnership: make(map[string]bool),
+		VarTable:           make(map[string]*IRVarInfo),
+	}
+}
+
 // IRValue — значение в IR: имя переменной + её тип.
 //
 //	IRValue{Type: "int", Var: "t1"}  — int-переменная t1
@@ -33,6 +41,14 @@ import "skrp/res/front"
 type IRValue struct {
 	Type string
 	Var  string
+}
+
+type IRVarInfo struct {
+	Name     string // человекочитаемое (для debug)
+	Hash     string // sha256(name + scope + id) → первые 16 символов
+	Type     string
+	Scope    string // имя функции
+	IsGlobal bool
 }
 
 // Opcode — семантическая операция IR.
@@ -284,6 +300,8 @@ type IRProgram struct {
 	Config             *front.Config
 	GlobalIncludeC     string
 	CFunctionOwnership map[string]bool
+	VarTable           map[string]*IRVarInfo // key: хеш
+	NextVarID          int
 }
 
 type IRErrorDecl struct {

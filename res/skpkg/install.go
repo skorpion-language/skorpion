@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"skrp/res/front"
+	"skrp/res/utils"
 )
 
 var ErrDeclined = errors.New("declined by user")
@@ -174,7 +175,7 @@ func Install(opts InstallOptions) (*InstallResult, error) {
 		}
 	}
 
-	blobDir := filepath.Join(stage, includeDirName)
+	blobDir := filepath.Join(stage, "include")
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -242,7 +243,7 @@ func Install(opts InstallOptions) (*InstallResult, error) {
 	} else {
 		libsRoot = filepath.Join(projectDir, filepath.FromSlash(libsRoot))
 	}
-	libRel := lib.Author + "/" + lib.Name + "/" + manifest.Library.File
+	libRel := utils.LibraryInstallPath(lib.Author, lib.Name, manifest.Library.File)
 	if err := EnsureNoSymlinks(libsRoot, libRel); err != nil {
 		return nil, err
 	}
@@ -346,7 +347,7 @@ func Install(opts InstallOptions) (*InstallResult, error) {
 
 	// Пишем ccflags.json, если есть флаги.
 	if HasCCFlags(manifest.CCFlags) {
-		ccflagsPath := filepath.Join(libsRoot, lib.Author, lib.Name, CCFlagsFileName)
+		ccflagsPath := filepath.Join(libsRoot, utils.CCFlagsInstallPath(lib.Author, lib.Name))
 		if err := tx.MkdirAll(filepath.Dir(ccflagsPath)); err != nil {
 			return nil, err
 		}

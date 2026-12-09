@@ -681,6 +681,24 @@ func (sa *SemanticAnalyzer) analyzeNode(node front.Node) front.Node {
 }
 
 func (sa *SemanticAnalyzer) analyzeFieldAccess(fa *front.FieldAccess) front.Node {
+	// Проверяем, что Object — alias импорта
+	for _, imp := range sa.Program.Imports {
+		alias := imp.Alias
+		if alias == "" {
+			alias = front.GetModuleName(imp.Path)
+		}
+		if alias == fa.Object {
+			// m.PI → ищем PI в глобалах std/math
+			if gv := sa.ImportManager.GetGlobalVar(alias, fa.Field); gv != nil {
+				return fa // OK
+			}
+			sa.addError("1547",
+				fmt.Sprintf("Module '%s' has no global '%s'", alias, fa.Field),
+				fa.GetLine(), fa.GetColumn(), sa.CurrentFile)
+			return fa
+		}
+	}
+
 	sym := sa.CurrentScope.Resolve(fa.Object)
 	if sym == nil {
 		sa.addError("1514",
