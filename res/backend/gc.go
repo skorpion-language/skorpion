@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"skrp/res/front"
+	"skrp/res/utils"
 )
 
 // ============================================================================
@@ -91,6 +92,9 @@ func (gc *GCAnalyzer) collectVariables(fn *IRFunction) []string {
 }
 
 func (gc *GCAnalyzer) isHeapType(t string) bool {
+	if t == "any" || utils.IsUnionType(t) {
+		return true
+	}
 	if strings.Contains(t, "string") {
 		return true
 	}
@@ -113,37 +117,32 @@ func (gc *GCAnalyzer) isHeapType(t string) bool {
 func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]bool {
 	allocated := make(map[string]bool)
 	for _, ins := range fn.Instructions {
-		// Литералы — не аллокации (C-константы).
-		// Реальные аллокации:
-		//   OpConstString, OpConstNull, OpArrayNew, OpDictNew,
-		//   OpConcat*, OpCall (если callAllocates), OpPromiseNew,
-		//   OpCopy (глубокая копия — новая память), OpAsyncSpawn
 		if ins.Result == "" {
 			continue
 		}
 		switch ins.Op {
-		case OpConstString, OpConstNull, OpArrayNew, OpDictNew,
+		case OpConstString, OpArrayNew, OpDictNew,
 			OpConcat, OpConcatCC, OpConcatCS, OpConcatSC, OpConcatAll,
 			OpCopy:
 			allocated[ins.Result] = true
 		case OpCall:
+			// Если вызывается наша внутренняя функция, которая сама освобождает ресурсы (например, sk_char_add_char),
+			// то результат может быть owned, но источник - нет.
+			// Пока оставим стандартную логику, так как codegen теперь освобождает временные объекты внутри функций.
 			if gc.callReturnsOwned(ins.Arg1) {
 				allocated[ins.Result] = true
 			}
 		case OpCast:
-			// Cast в string — новая память (char_to_string, int_to_string, ...).
 			if ins.ReturnType == "string" {
 				allocated[ins.Result] = true
 			}
 		case OpWrapAny:
-			// sk_any владеет памятью, если это string/arr/dict.
-			if t := ins.Metadata; t == "string" || strings.Contains(t, "arr") || strings.Contains(t, "dict") {
+			if t := ins.Metadata; t == "string" || t == "string_take" ||
+				strings.Contains(t, "arr") || strings.Contains(t, "dict") {
 				allocated[ins.Result] = true
 			}
 		}
 	}
-
-	// Распространение владения через OpAssign / OpCopy.
 	changed := true
 	for changed {
 		changed = false
@@ -160,8 +159,6 @@ func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]
 			}
 		}
 	}
-
-	// Снимаем владение с тех, кто передал дальше.
 	moved := make(map[string]bool)
 	for _, ins := range fn.Instructions {
 		if (ins.Op == OpAssign || ins.Op == OpCopy) &&
@@ -182,15 +179,16 @@ func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]
 				}
 			}
 		}
+		if ins.Op == OpWrapAny && ins.Metadata == "string_take" && ins.Arg1 != "" {
+			moved[ins.Arg1] = true
+		}
 	}
-
 	owners := make(map[string]bool)
 	for _, v := range variables {
 		if allocated[v] && !moved[v] {
 			owners[v] = true
 		}
 	}
-
 	return owners
 }
 
@@ -708,6 +706,9 @@ func (gc *GCAnalyzer) emitFree(out []IRInstruction, fn *IRFunction, i int, v str
 
 // freeOpFor — какой opcode освобождения использовать для данного Skorpion-типа.
 func (gc *GCAnalyzer) freeOpFor(skType string) Opcode {
+	if skType == "any" || utils.IsUnionType(skType) {
+		return OpFreeAny
+	}
 	if strings.Contains(skType, "string") {
 		return OpFreeString
 	}

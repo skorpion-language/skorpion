@@ -73,8 +73,9 @@ const (
 
 	// --- GC (compile-time free) ---
 	OpFreeString Opcode = "free_string" // free(Arg1.value)
-	OpFreeArray  Opcode = "free_array"  // sk_array_deep_free(Arg1.value)
-	OpFreeDict   Opcode = "free_dict"   // sk_dict_deep_free(Arg1.value)
+	OpFreeAny    Opcode = "free_any"
+	OpFreeArray  Opcode = "free_array" // sk_array_deep_free(Arg1.value)
+	OpFreeDict   Opcode = "free_dict"  // sk_dict_deep_free(Arg1.value)
 
 	// --- Присваивание ---
 	OpAssign Opcode = "assign" // Result = Arg1

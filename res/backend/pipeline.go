@@ -2767,12 +2767,12 @@ func (p *Pipeline) wrapToAny(t string, val IRValue, irFn *IRFunction) IRValue {
 	}
 	tmp := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: "any", Name: tmp})
+	meta := t
+	if t == "string" {
+		meta = "string_take"
+	}
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
-		Op:         OpWrapAny,
-		Result:     tmp,
-		Arg1:       val.Var,
-		ReturnType: "any",
-		Metadata:   t,
+		Op: OpWrapAny, Result: tmp, Arg1: val.Var, ReturnType: "any", Metadata: meta,
 	})
 	return IRValue{Type: "any", Var: tmp}
 }
@@ -4259,10 +4259,8 @@ func (p *Pipeline) cNameForFunc(name string) string {
 
 func (p *Pipeline) processTernary(t *front.TernaryExpr, irFn *IRFunction) IRValue {
 	cond := p.processExpression(t.Condition, irFn)
-
 	thenType := p.getExprType(t.Then, irFn)
 	elseType := p.getExprType(t.Else, irFn)
-
 	resultType := thenType
 	if resultType == "" {
 		resultType = elseType
@@ -4270,22 +4268,50 @@ func (p *Pipeline) processTernary(t *front.TernaryExpr, irFn *IRFunction) IRValu
 	if resultType == "" {
 		resultType = "int"
 	}
-
 	thenVal := p.processExpression(t.Then, irFn)
 	elseVal := p.processExpression(t.Else, irFn)
-
 	result := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: resultType, Name: result})
 
+	// Реализация тернарного оператора через метки и goto
+	thenLabel := p.newLabel()
+	elseLabel := p.newLabel()
+	endLabel := p.newLabel()
+
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
-		Op:         "ternary",
+		Op:     OpIf,
+		Result: cond.Var,
+		Arg1:   thenLabel,
+		Arg2:   elseLabel,
+	})
+	irFn.Instructions = append(irFn.Instructions, IRInstruction{
+		Op:     OpLabel,
+		Result: thenLabel,
+	})
+	irFn.Instructions = append(irFn.Instructions, IRInstruction{
+		Op:         OpAssign,
 		Result:     result,
-		Arg1:       cond.Var,
-		Arg2:       thenVal.Var,
-		Arg3:       elseVal.Var,
+		Arg1:       thenVal.Var,
 		ReturnType: resultType,
 	})
-
+	irFn.Instructions = append(irFn.Instructions, IRInstruction{
+		Op:   OpGoto,
+		Arg1: endLabel,
+	})
+	irFn.Instructions = append(irFn.Instructions, IRInstruction{
+		Op:     OpLabel,
+		Result: elseLabel,
+	})
+	irFn.Instructions = append(irFn.Instructions, IRInstruction{
+		Op:         OpAssign,
+		Result:     result,
+		Arg1:       elseVal.Var,
+		ReturnType: resultType,
+	})
+	irFn.Instructions = append(irFn.Instructions, IRInstruction{
+		Op:     OpLabel,
+		Result: endLabel,
+	})
 	return IRValue{Type: resultType, Var: result}
 }
 
