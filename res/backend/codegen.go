@@ -116,6 +116,9 @@ func (cg *CodeGenerator) writeRuntime() {
 func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("// Skorpion type definitions")
 	cg.writeLine("typedef struct { int value; _Atomic int __is_null; } sk_int;")
+	cg.writeLine("typedef struct { uint8_t value; _Atomic int __is_null; } sk_uwee;")
+	cg.writeLine("typedef struct { int8_t value; _Atomic int __is_null; } sk_wee;")
+	cg.writeLine("typedef struct { int64_t value; _Atomic int __is_null; } sk_long;")
 	cg.writeLine("typedef uint8_t sk_char;")
 	cg.writeLine("typedef struct { float value; _Atomic int __is_null; int8_t prec; } sk_float;")
 	cg.writeLine("typedef struct { double value; _Atomic int __is_null; int8_t prec; } sk_double;")
@@ -127,6 +130,9 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("typedef struct { sk_dict* value; _Atomic int __is_null; } sk_dict_ref;")
 	cg.writeLine("")
 	cg.writeLine("#define SK_NULL_int    ((sk_int){0, 1})")
+	cg.writeLine("#define SK_NULL_uwee ((sk_uwee){0, 1})")
+	cg.writeLine("#define SK_NULL_wee  ((sk_wee){0, 1})")
+	cg.writeLine("#define SK_NULL_long ((sk_long){0, 1})")
 	cg.writeLine("#define SK_NULL_char   ((sk_char)0)")
 	cg.writeLine("#define SK_NULL_float  ((sk_float){0, 1, -1})")
 	cg.writeLine("#define SK_NULL_double ((sk_double){0, 1, -1})")
@@ -136,6 +142,9 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("#define SK_NULL_dict   ((sk_dict_ref){NULL, 1})")
 	cg.writeLine("")
 	cg.writeLine("#define SK_NOTREADY_int    ((sk_int){0, 2})")
+	cg.writeLine("#define SK_NOTREADY_uwee ((sk_uwee){0, 2})")
+	cg.writeLine("#define SK_NOTREADY_wee  ((sk_wee){0, 2})")
+	cg.writeLine("#define SK_NOTREADY_long ((sk_long){0, 2})")
 	cg.writeLine("#define SK_NOTREADY_float  ((sk_float){0, 2, -1})")
 	cg.writeLine("#define SK_NOTREADY_double ((sk_double){0, 2, -1})")
 	cg.writeLine("#define SK_NOTREADY_bool   ((sk_bool){0, 2})")
@@ -181,6 +190,36 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("    int capacity;")
 	cg.writeLine("    int length;")
 	cg.writeLine("};")
+	cg.writeLine("")
+
+	cg.writeLine("// uwee / wee / long constructors")
+	cg.writeLine("sk_uwee sk_uwee_new(uint8_t v) { sk_uwee r; r.value = v; r.__is_null = 0; return r; }")
+	cg.writeLine("sk_wee sk_wee_new(int8_t v) { sk_wee r; r.value = v; r.__is_null = 0; return r; }")
+	cg.writeLine("sk_long sk_long_new(int64_t v) { sk_long r; r.value = v; r.__is_null = 0; return r; }")
+	cg.writeLine("")
+
+	cg.writeLine("#define SK_INT_OPS(T, CT, FMT, NULL_MACRO) \\")
+	cg.writeLine("    T T##_add(T a, T b) { if (a.__is_null || b.__is_null) return NULL_MACRO; return T##_new(a.value + b.value); } \\")
+	cg.writeLine("    T T##_sub(T a, T b) { if (a.__is_null || b.__is_null) return NULL_MACRO; return T##_new(a.value - b.value); } \\")
+	cg.writeLine("    T T##_mul(T a, T b) { if (a.__is_null || b.__is_null) return NULL_MACRO; return T##_new(a.value * b.value); } \\")
+	cg.writeLine("    T T##_div(T a, T b) { if (a.__is_null || b.__is_null || b.value == 0) return NULL_MACRO; return T##_new(a.value / b.value); } \\")
+	cg.writeLine("    T T##_mod(T a, T b) { if (a.__is_null || b.__is_null || b.value == 0) return NULL_MACRO; return T##_new(a.value % b.value); } \\")
+	cg.writeLine("    T T##_neg(T a) { if (a.__is_null) return NULL_MACRO; return T##_new(-a.value); } \\")
+	cg.writeLine("    sk_bool T##_lt(T a, T b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value < b.value); } \\")
+	cg.writeLine("    sk_bool T##_gt(T a, T b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value > b.value); } \\")
+	cg.writeLine("    sk_bool T##_le(T a, T b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value <= b.value); } \\")
+	cg.writeLine("    sk_bool T##_ge(T a, T b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value >= b.value); } \\")
+	cg.writeLine("    sk_bool T##_eq(T a, T b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value == b.value); } \\")
+	cg.writeLine("    sk_bool T##_ne(T a, T b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value != b.value); } \\")
+	cg.writeLine("    sk_string T##_to_string(T a) { if (a.__is_null) return sk_string_new(\"null\"); char buf[32]; snprintf(buf, 32, FMT, a.value); return sk_string_new(buf); } \\")
+	cg.writeLine("    sk_any T##_to_any(T a) { if (a.__is_null) return any_null(); sk_any r; r.type = 0; r.prec = -1; r.__is_null = 0; r.data.i = (int)a.value; return r; } \\")
+	cg.writeLine("    sk_int T##_to_int(T a) { if (a.__is_null) return SK_NULL_int; return sk_int_new((int)a.value); } \\")
+	cg.writeLine("    sk_bool T##_to_bool(T a) { if (a.__is_null) return SK_NULL_bool; return sk_bool_new(a.value != 0); } \\")
+	cg.writeLine("    sk_float T##_to_float(T a) { if (a.__is_null) return SK_NULL_float; return sk_float_new((float)a.value); } \\")
+	cg.writeLine("    sk_double T##_to_double(T a) { if (a.__is_null) return SK_NULL_double; return sk_double_new((double)a.value); } \\")
+	cg.writeLine("    sk_long T##_to_long(T a) { if (a.__is_null) return SK_NULL_long; return sk_long_new((int64_t)a.value); } \\")
+	cg.writeLine("    T T##_from_int(sk_int a) { if (a.__is_null) return NULL_MACRO; return T##_new((CT)a.value); } \\")
+	cg.writeLine("    T T##_from_long(sk_long a) { if (a.__is_null) return NULL_MACRO; return T##_new((CT)a.value); } \\")
 	cg.writeLine("")
 
 	cg.writeLine("int __sk__argc = 0;")
@@ -1188,6 +1227,10 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("    return actual[len] == '\\0' || actual[len] == '.';")
 	cg.writeLine("}")
 	cg.writeLine("")
+	cg.writeLine("SK_INT_OPS(sk_uwee, uint8_t, \"%u\", SK_NULL_uwee)")
+	cg.writeLine("SK_INT_OPS(sk_wee,  int8_t,  \"%d\", SK_NULL_wee)")
+	cg.writeLine("SK_INT_OPS(sk_long, int64_t, \"%lld\", SK_NULL_long)")
+	cg.writeLine("")
 }
 
 func (cg *CodeGenerator) writeAsyncRuntime() {
@@ -1201,7 +1244,7 @@ func (cg *CodeGenerator) writeAsyncRuntime() {
 	cg.writeLine("}")
 	cg.writeLine("")
 
-	types := []string{"int", "float", "double", "bool", "string", "arr", "dict", "any"}
+	types := []string{"int", "uwee", "wee", "long", "float", "double", "bool", "string", "arr", "dict", "any"}
 	for _, t := range types {
 		cType := "sk_" + t
 		if t == "dict" {
@@ -1867,6 +1910,12 @@ func (cg *CodeGenerator) emit(ins *IRInstruction, fn *IRFunction) {
 	// --- Литералы ---
 	case OpConstInt:
 		cg.writeLine(fmt.Sprintf("%s%s = sk_int_new(%s);", indent, ins.Result, ins.Arg1))
+	case OpConstUwee:
+		cg.writeLine(fmt.Sprintf("%s%s = sk_uwee_new(%s);", indent, ins.Result, ins.Arg1))
+	case OpConstWee:
+		cg.writeLine(fmt.Sprintf("%s%s = sk_wee_new(%s);", indent, ins.Result, ins.Arg1))
+	case OpConstLong:
+		cg.writeLine(fmt.Sprintf("%s%s = sk_long_new(%s);", indent, ins.Result, ins.Arg1))
 	case OpConstFloat:
 		cg.writeLine(fmt.Sprintf("%s%s = sk_float_new(%sf);", indent, ins.Result, ins.Arg1))
 	case OpConstDouble:
@@ -2305,6 +2354,12 @@ func (cg *CodeGenerator) toStringFrom(srcType, v string) string {
 	switch {
 	case srcType == "int":
 		return fmt.Sprintf("sk_int_to_string(%s)", v)
+	case srcType == "uwee":
+		return fmt.Sprintf("sk_uwee_to_string(%s)", v)
+	case srcType == "wee":
+		return fmt.Sprintf("sk_wee_to_string(%s)", v)
+	case srcType == "long":
+		return fmt.Sprintf("sk_long_to_string(%s)", v)
 	case srcType == "float":
 		return fmt.Sprintf("sk_float_to_string(%s)", v)
 	case srcType == "double":
@@ -2327,6 +2382,101 @@ func (cg *CodeGenerator) toStringFrom(srcType, v string) string {
 
 // scalarCastExpr2 — typed → typed.
 func (cg *CodeGenerator) scalarCastExpr2(fromType, toType, v string) string {
+	// uwee → *
+	if fromType == "uwee" {
+		switch toType {
+		case "int":
+			return fmt.Sprintf("sk_uwee_to_int(%s)", v)
+		case "long":
+			return fmt.Sprintf("sk_uwee_to_long(%s)", v)
+		case "float":
+			return fmt.Sprintf("sk_uwee_to_float(%s)", v)
+		case "double":
+			return fmt.Sprintf("sk_uwee_to_double(%s)", v)
+		case "bool":
+			return fmt.Sprintf("sk_uwee_to_bool(%s)", v)
+		case "any":
+			return fmt.Sprintf("sk_uwee_to_any(%s)", v)
+		}
+	}
+
+	// wee → *
+	if fromType == "wee" {
+		switch toType {
+		case "int":
+			return fmt.Sprintf("sk_wee_to_int(%s)", v)
+		case "long":
+			return fmt.Sprintf("sk_wee_to_long(%s)", v)
+		case "float":
+			return fmt.Sprintf("sk_wee_to_float(%s)", v)
+		case "double":
+			return fmt.Sprintf("sk_wee_to_double(%s)", v)
+		case "bool":
+			return fmt.Sprintf("sk_wee_to_bool(%s)", v)
+		case "any":
+			return fmt.Sprintf("sk_wee_to_any(%s)", v)
+		}
+	}
+
+	// long → *
+	if fromType == "long" {
+		switch toType {
+		case "int":
+			return fmt.Sprintf("sk_long_to_int(%s)", v)
+		case "float":
+			return fmt.Sprintf("sk_float_new((float)%s.value)", v)
+		case "double":
+			return fmt.Sprintf("sk_double_new((double)%s.value)", v)
+		case "bool":
+			return fmt.Sprintf("sk_bool_new(%s.value != 0)", v)
+		case "any":
+			return fmt.Sprintf("sk_long_to_any(%s)", v)
+		case "uwee":
+			return fmt.Sprintf("sk_uwee_from_long(%s)", v)
+		case "wee":
+			return fmt.Sprintf("sk_wee_from_long(%s)", v)
+		}
+	}
+
+	// * → uwee/wee/long
+	if toType == "uwee" {
+		switch fromType {
+		case "int":
+			return fmt.Sprintf("sk_uwee_from_int(%s)", v)
+		case "long":
+			return fmt.Sprintf("sk_uwee_from_long(%s)", v)
+		case "float":
+			return fmt.Sprintf("sk_uwee_new((uint8_t)%s.value)", v)
+		case "double":
+			return fmt.Sprintf("sk_uwee_new((uint8_t)%s.value)", v)
+		}
+	}
+	if toType == "wee" {
+		switch fromType {
+		case "int":
+			return fmt.Sprintf("sk_wee_from_int(%s)", v)
+		case "long":
+			return fmt.Sprintf("sk_wee_from_long(%s)", v)
+		case "float":
+			return fmt.Sprintf("sk_wee_new((int8_t)%s.value)", v)
+		case "double":
+			return fmt.Sprintf("sk_wee_new((int8_t)%s.value)", v)
+		}
+	}
+	if toType == "long" {
+		switch fromType {
+		case "int":
+			return fmt.Sprintf("sk_long_new((int64_t)%s.value)", v)
+		case "float":
+			return fmt.Sprintf("sk_long_new((int64_t)%s.value)", v)
+		case "double":
+			return fmt.Sprintf("sk_long_new((int64_t)%s.value)", v)
+		case "uwee":
+			return fmt.Sprintf("sk_uwee_to_long(%s)", v)
+		case "wee":
+			return fmt.Sprintf("sk_wee_to_long(%s)", v)
+		}
+	}
 	// int → float / double / bool / char
 	if fromType == "int" {
 		switch toType {
@@ -2627,6 +2777,12 @@ func (cg *CodeGenerator) typeToC(typ string) string {
 	switch typ {
 	case "int":
 		return "sk_int"
+	case "uwee":
+		return "sk_uwee"
+	case "wee":
+		return "sk_wee"
+	case "long":
+		return "sk_long"
 	case "string":
 		return "sk_string"
 	case "float":
@@ -2718,24 +2874,18 @@ func (cg *CodeGenerator) notreadySuffix(t string) string {
 		return "arr"
 	}
 	switch t {
-	case "int":
-		return "int"
-	case "string":
-		return "string"
-	case "float":
-		return "float"
-	case "double":
-		return "double"
-	case "bool":
-		return "bool"
-	case "dict":
-		return "dict"
-	case "any":
-		return "any"
+	case "int", "string", "float", "double", "bool", "dict", "any":
+		return t
+	case "uwee":
+		return "uwee"
+	case "wee":
+		return "wee"
+	case "long":
+		return "long"
 	case "void":
-		return "int" // для async void используется sk_int как сигнал
+		return "int"
 	case "char":
-		return "int" // char не бывает notready
+		return "int"
 	}
 	return "int"
 }

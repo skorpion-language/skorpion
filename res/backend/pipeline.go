@@ -2066,6 +2066,56 @@ func (p *Pipeline) processBinary(bin *front.BinaryExpr, irFn *IRFunction) IRValu
 	left := p.processExpression(bin.Left, irFn)
 	right := p.processExpression(bin.Right, irFn)
 
+	// === uwee / wee / long ===
+	if leftType == "uwee" || leftType == "wee" || leftType == "long" ||
+		rightType == "uwee" || rightType == "wee" || rightType == "long" {
+
+		commonType := leftType
+		if leftType != rightType {
+			commonType = "int"
+			if leftType == "long" || rightType == "long" {
+				commonType = "long"
+			}
+			if (leftType == "uwee" && rightType == "wee") || (leftType == "wee" && rightType == "uwee") {
+				commonType = "int"
+			}
+		}
+
+		if leftType != commonType {
+			left = p.convertToType(left, leftType, commonType, irFn)
+			leftType = commonType
+		}
+		if rightType != commonType {
+			right = p.convertToType(right, rightType, commonType, irFn)
+			rightType = commonType
+		}
+
+		if isComparisonOp(bin.Op) {
+			result := p.newTemp()
+			irFn.Locals = append(irFn.Locals, IRLocal{Type: "bool", Name: result})
+			irFn.Instructions = append(irFn.Instructions, IRInstruction{
+				Op:         cmpOpcode(bin.Op),
+				Result:     result,
+				Arg1:       left.Var,
+				Arg2:       right.Var,
+				ReturnType: "bool",
+				Metadata:   commonType,
+			})
+			return IRValue{Type: "bool", Var: result}
+		}
+
+		result := p.newTemp()
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: commonType, Name: result})
+		irFn.Instructions = append(irFn.Instructions, IRInstruction{
+			Op:         arithOpcode(bin.Op),
+			Result:     result,
+			Arg1:       left.Var,
+			Arg2:       right.Var,
+			ReturnType: commonType,
+		})
+		return IRValue{Type: commonType, Var: result}
+	}
+
 	if bin.Op == "&&" || bin.Op == "||" {
 		result := p.newTemp()
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: "bool", Name: result})
@@ -2449,10 +2499,34 @@ func (p *Pipeline) processExpression(expr front.Node, irFn *IRFunction) IRValue 
 func (p *Pipeline) emitNumber(n *front.Number, irFn *IRFunction) IRValue {
 	result := p.newTemp()
 
-	// Префиксы 0x, 0b, 0o
+	// Префиксы 0x, 0b, 0o, 0d — int (или uwee/wee/long, если есть суффикс)
 	if len(n.Value) > 2 && n.Value[0] == '0' {
 		prefix := n.Value[1]
-		if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' {
+		if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' || prefix == 'd' || prefix == 'D' {
+			// Суффиксы u/w/l
+			last := n.Value[len(n.Value)-1]
+			if last == 'u' || last == 'U' {
+				val := n.Value[:len(n.Value)-1]
+				v, _ := strconv.ParseUint(val, 0, 8)
+				irFn.Locals = append(irFn.Locals, IRLocal{Type: "uwee", Name: result})
+				irFn.Instructions = append(irFn.Instructions, NewConstUwee(result, uint8(v)))
+				return IRValue{Type: "uwee", Var: result}
+			}
+			if last == 'w' || last == 'W' {
+				val := n.Value[:len(n.Value)-1]
+				v, _ := strconv.ParseInt(val, 0, 8)
+				irFn.Locals = append(irFn.Locals, IRLocal{Type: "wee", Name: result})
+				irFn.Instructions = append(irFn.Instructions, NewConstWee(result, int8(v)))
+				return IRValue{Type: "wee", Var: result}
+			}
+			if last == 'l' || last == 'L' {
+				val := n.Value[:len(n.Value)-1]
+				v, _ := strconv.ParseInt(val, 0, 64)
+				irFn.Locals = append(irFn.Locals, IRLocal{Type: "long", Name: result})
+				irFn.Instructions = append(irFn.Instructions, NewConstLong(result, v))
+				return IRValue{Type: "long", Var: result}
+			}
+			// Без суффикса — int
 			v, _ := strconv.ParseInt(n.Value, 0, 64)
 			irFn.Locals = append(irFn.Locals, IRLocal{Type: "int", Name: result})
 			irFn.Instructions = append(irFn.Instructions, NewConstInt(result, v))
@@ -2460,17 +2534,46 @@ func (p *Pipeline) emitNumber(n *front.Number, irFn *IRFunction) IRValue {
 		}
 	}
 
+	// Суффиксы u/w/l (для десятичных)
+	last := n.Value[len(n.Value)-1]
+	if last == 'u' || last == 'U' {
+		val := n.Value[:len(n.Value)-1]
+		v, _ := strconv.ParseUint(val, 10, 8)
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: "uwee", Name: result})
+		irFn.Instructions = append(irFn.Instructions, NewConstUwee(result, uint8(v)))
+		return IRValue{Type: "uwee", Var: result}
+	}
+	if last == 'w' || last == 'W' {
+		val := n.Value[:len(n.Value)-1]
+		v, _ := strconv.ParseInt(val, 10, 8)
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: "wee", Name: result})
+		irFn.Instructions = append(irFn.Instructions, NewConstWee(result, int8(v)))
+		return IRValue{Type: "wee", Var: result}
+	}
+	if last == 'l' || last == 'L' {
+		val := n.Value[:len(n.Value)-1]
+		v, _ := strconv.ParseInt(val, 10, 64)
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: "long", Name: result})
+		irFn.Instructions = append(irFn.Instructions, NewConstLong(result, v))
+		return IRValue{Type: "long", Var: result}
+	}
+
+	// Суффикс f/F — float
 	if strings.HasSuffix(n.Value, "f") || strings.HasSuffix(n.Value, "F") {
 		val := n.Value[:len(n.Value)-1]
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: "float", Name: result})
 		irFn.Instructions = append(irFn.Instructions, NewConstFloat(result, val))
 		return IRValue{Type: "float", Var: result}
 	}
+
+	// Точка — double
 	if strings.Contains(n.Value, ".") {
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: "double", Name: result})
 		irFn.Instructions = append(irFn.Instructions, NewConstDouble(result, n.Value))
 		return IRValue{Type: "double", Var: result}
 	}
+
+	// Обычный int
 	v, _ := strconv.ParseInt(n.Value, 10, 64)
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: "int", Name: result})
 	irFn.Instructions = append(irFn.Instructions, NewConstInt(result, v))
@@ -3800,16 +3903,42 @@ func (p *Pipeline) processToArr(args []front.Node, irFn *IRFunction) IRValue {
 func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 	switch n := expr.(type) {
 	case *front.Number:
-		// Префиксы 0x, 0b, 0o — всегда int
+		// Префиксы 0x, 0b, 0o, 0d — int (или uwee/wee/long, если есть суффикс)
 		if len(n.Value) > 2 && n.Value[0] == '0' {
 			prefix := n.Value[1]
-			if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' {
+			if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' || prefix == 'd' || prefix == 'D' {
+				// Суффиксы u/w/l
+				last := n.Value[len(n.Value)-1]
+				if last == 'u' || last == 'U' {
+					return "uwee"
+				}
+				if last == 'w' || last == 'W' {
+					return "wee"
+				}
+				if last == 'l' || last == 'L' {
+					return "long"
+				}
 				return "int"
 			}
 		}
+
+		// Суффиксы u/w/l (для десятичных)
+		last := n.Value[len(n.Value)-1]
+		if last == 'u' || last == 'U' {
+			return "uwee"
+		}
+		if last == 'w' || last == 'W' {
+			return "wee"
+		}
+		if last == 'l' || last == 'L' {
+			return "long"
+		}
+
+		// Суффикс f/F — float
 		if strings.HasSuffix(n.Value, "f") || strings.HasSuffix(n.Value, "F") {
 			return "float"
 		}
+		// Точка — double
 		if strings.Contains(n.Value, ".") {
 			return "double"
 		}
@@ -3896,11 +4025,24 @@ func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 		leftType := p.getExprType(n.Left, irFn)
 		rightType := p.getExprType(n.Right, irFn)
 
-		if isComparisonOp(n.Op) {
+		debug.Debug("leftType=%q rightType=%q", leftType, rightType)
+
+		if isComparisonOp(n.Op) || n.Op == "&&" || n.Op == "||" {
 			return "bool"
 		}
-		if n.Op == "&&" || n.Op == "||" {
-			return "bool"
+
+		// uwee / wee / long
+		if leftType == "uwee" || leftType == "wee" || leftType == "long" ||
+			rightType == "uwee" || rightType == "wee" || rightType == "long" {
+			if leftType == rightType {
+				return leftType
+			}
+			// Разные типы
+			if leftType == "long" || rightType == "long" {
+				return "long"
+			}
+			// uwee + wee → int
+			return "int"
 		}
 
 		if utils.IsUnionType(leftType) || utils.IsUnionType(rightType) {

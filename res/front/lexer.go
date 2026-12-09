@@ -463,6 +463,9 @@ func (l *Lexer) readIdent() Token {
 		"null":     TOKEN_KEYWORD,
 		"void":     TOKEN_KEYWORD,
 		"int":      TOKEN_KEYWORD,
+		"uwee":     TOKEN_KEYWORD,
+		"wee":      TOKEN_KEYWORD,
+		"long":     TOKEN_KEYWORD,
 		"char":     TOKEN_KEYWORD,
 		"string":   TOKEN_KEYWORD,
 		"async":    TOKEN_KEYWORD,
@@ -619,6 +622,21 @@ func (l *Lexer) readNumber() Token {
 	}
 	// Суффикс f/F — float
 	if l.pos < len(l.input) && (l.input[l.pos] == 'f' || l.input[l.pos] == 'F') {
+		l.pos++
+		l.col++
+	}
+	// Суффикс u/U — uwee (uint8)
+	if l.pos < len(l.input) && (l.input[l.pos] == 'u' || l.input[l.pos] == 'U') {
+		l.pos++
+		l.col++
+	}
+	// Суффикс w/W — wee (int8)
+	if l.pos < len(l.input) && (l.input[l.pos] == 'w' || l.input[l.pos] == 'W') {
+		l.pos++
+		l.col++
+	}
+	// Суффикс l/L — long (int64)
+	if l.pos < len(l.input) && (l.input[l.pos] == 'l' || l.input[l.pos] == 'L') {
 		l.pos++
 		l.col++
 	}

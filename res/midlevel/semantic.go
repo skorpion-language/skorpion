@@ -1348,11 +1348,70 @@ func (sa *SemanticAnalyzer) isBinaryOpValid(op, l, r string) bool {
 
 func (sa *SemanticAnalyzer) analyzeNumber(num *front.Number) front.Node {
 	value := num.Value
+
+	// Суффиксы u/w/l — uwee/wee/long
+	last := value[len(value)-1]
+	if last == 'u' || last == 'U' || last == 'w' || last == 'W' || last == 'l' || last == 'L' {
+		trimmed := value[:len(value)-1]
+		// Если есть 0x/0b/0o — парсим с базой 0
+		if len(trimmed) > 2 && trimmed[0] == '0' {
+			prefix := trimmed[1]
+			if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' || prefix == 'd' || prefix == 'D' {
+				if last == 'u' || last == 'U' {
+					_, err := strconv.ParseUint(trimmed, 0, 8)
+					if err != nil {
+						sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
+							num.GetLine(), num.GetColumn(), sa.CurrentFile)
+					}
+					return num
+				}
+				if last == 'w' || last == 'W' {
+					_, err := strconv.ParseInt(trimmed, 0, 8)
+					if err != nil {
+						sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
+							num.GetLine(), num.GetColumn(), sa.CurrentFile)
+					}
+					return num
+				}
+				// long
+				_, err := strconv.ParseInt(trimmed, 0, 64)
+				if err != nil {
+					sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
+						num.GetLine(), num.GetColumn(), sa.CurrentFile)
+				}
+				return num
+			}
+		}
+		// Десятичные
+		if last == 'u' || last == 'U' {
+			_, err := strconv.ParseUint(trimmed, 10, 8)
+			if err != nil {
+				sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
+					num.GetLine(), num.GetColumn(), sa.CurrentFile)
+			}
+			return num
+		}
+		if last == 'w' || last == 'W' {
+			_, err := strconv.ParseInt(trimmed, 10, 8)
+			if err != nil {
+				sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
+					num.GetLine(), num.GetColumn(), sa.CurrentFile)
+			}
+			return num
+		}
+		// long
+		_, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
+				num.GetLine(), num.GetColumn(), sa.CurrentFile)
+		}
+		return num
+	}
+
+	// Остальное — как было (float/double/int без суффикса)
 	if strings.HasSuffix(value, "f") || strings.HasSuffix(value, "F") {
 		value = value[:len(value)-1]
 	}
-
-	// Если есть префикс 0x, 0b, 0o — парсим через ParseInt с базой 0
 	if len(value) > 2 && value[0] == '0' {
 		prefix := value[1]
 		if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' {
@@ -1364,8 +1423,6 @@ func (sa *SemanticAnalyzer) analyzeNumber(num *front.Number) front.Node {
 			return num
 		}
 	}
-
-	// Обычное число
 	if _, err := strconv.Atoi(value); err != nil {
 		if _, err := strconv.ParseFloat(value, 64); err != nil {
 			sa.addError("1513", fmt.Sprintf("Invalid number '%s'", num.Value),
@@ -1851,7 +1908,8 @@ func (sa *SemanticAnalyzer) isValidType(typ string) bool {
 		return true
 	}
 	validTypes := map[string]bool{
-		"int": true, "string": true, "float": true, "double": true,
+		"int": true, "uwee": true, "wee": true, "long": true,
+		"string": true, "float": true, "double": true,
 		"bool": true, "char": true, "arr": true, "dict": true,
 		"void": true, "any": true,
 	}
@@ -1860,7 +1918,7 @@ func (sa *SemanticAnalyzer) isValidType(typ string) bool {
 
 func (sa *SemanticAnalyzer) isNumericType(typ string) bool {
 	numericTypes := map[string]bool{
-		"int": true, "float": true, "double": true,
+		"int": true, "float": true, "double": true, "uwee": true, "wee": true, "long": true,
 	}
 	return numericTypes[typ]
 }
@@ -1870,11 +1928,34 @@ func (sa *SemanticAnalyzer) getNodeType(node front.Node) string {
 	case *front.NotReady:
 		return "void"
 	case *front.Number:
+		// Префиксы 0x, 0b, 0o — int
 		if len(n.Value) > 2 && n.Value[0] == '0' {
 			prefix := n.Value[1]
 			if prefix == 'x' || prefix == 'X' || prefix == 'b' || prefix == 'B' || prefix == 'o' || prefix == 'O' {
+				// Но суффикс u/w/l может быть!
+				last := n.Value[len(n.Value)-1]
+				if last == 'u' || last == 'U' {
+					return "uwee"
+				}
+				if last == 'w' || last == 'W' {
+					return "wee"
+				}
+				if last == 'l' || last == 'L' {
+					return "long"
+				}
 				return "int"
 			}
+		}
+		// Суффиксы u/w/l
+		last := n.Value[len(n.Value)-1]
+		if last == 'u' || last == 'U' {
+			return "uwee"
+		}
+		if last == 'w' || last == 'W' {
+			return "wee"
+		}
+		if last == 'l' || last == 'L' {
+			return "long"
 		}
 		if strings.HasSuffix(n.Value, "f") || strings.HasSuffix(n.Value, "F") {
 			return "float"
@@ -1984,6 +2065,21 @@ func (sa *SemanticAnalyzer) getNodeType(node front.Node) string {
 		if n.Op == "&&" || n.Op == "||" {
 			return "bool"
 		}
+
+		// uwee / wee / long
+		if leftType == "uwee" || leftType == "wee" || leftType == "long" ||
+			rightType == "uwee" || rightType == "wee" || rightType == "long" {
+			if leftType == rightType {
+				return leftType
+			}
+			// Разные типы
+			if leftType == "long" || rightType == "long" {
+				return "long"
+			}
+			// uwee + wee → int
+			return "int"
+		}
+
 		if n.Op == "<" || n.Op == ">" || n.Op == "==" || n.Op == "!=" || n.Op == "<=" || n.Op == ">=" {
 			return "bool"
 		}

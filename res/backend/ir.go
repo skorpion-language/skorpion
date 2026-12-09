@@ -43,7 +43,10 @@ type Opcode string
 
 const (
 	// --- Литералы / константы ---
-	OpConstInt    Opcode = "const_int"    // Result = Arg1 (int)
+	OpConstInt    Opcode = "const_int" // Result = Arg1 (int)
+	OpConstUwee   Opcode = "const_uwee"
+	OpConstWee    Opcode = "const_wee"
+	OpConstLong   Opcode = "const_long"
 	OpConstFloat  Opcode = "const_float"  // Result = Arg1 (float)
 	OpConstDouble Opcode = "const_double" // Result = Arg1 (double)
 	OpConstString Opcode = "const_string" // Result = Arg1 (string literal)
@@ -303,6 +306,18 @@ type IRErrorField struct {
 // NewConstInt создаёт инструкцию «Result = N (int)».
 func NewConstInt(result string, v int64) IRInstruction {
 	return IRInstruction{Op: OpConstInt, Result: result, Arg1: itoa(v), ReturnType: "int"}
+}
+
+func NewConstUwee(result string, v uint8) IRInstruction {
+	return IRInstruction{Op: OpConstUwee, Result: result, Arg1: itoa(int64(v)), ReturnType: "uwee"}
+}
+
+func NewConstWee(result string, v int8) IRInstruction {
+	return IRInstruction{Op: OpConstWee, Result: result, Arg1: itoa(int64(v)), ReturnType: "wee"}
+}
+
+func NewConstLong(result string, v int64) IRInstruction {
+	return IRInstruction{Op: OpConstLong, Result: result, Arg1: itoa(v), ReturnType: "long"}
 }
 
 // NewConstFloat создаёт инструкцию «Result = V (float)».

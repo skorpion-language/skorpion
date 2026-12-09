@@ -12,8 +12,9 @@ includeC ~~~
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
 
-// Конвертирует строку в число с учётом префикса (0x, 0b, 0o, 0d)
+// Конвертирует строку в число с учётом префикса (0x, 0b, 0o, 0d).
 // Возвращает 1 при успехе, 0 при ошибке.
 static int __sk__num_parse(const char* s, long long* out) {
     if (!s || !*s) return 0;
@@ -34,7 +35,6 @@ static int __sk__num_parse(const char* s, long long* out) {
     errno = 0;
     long long v = strtoll(p, &end, base);
     if (errno != 0 || end == p) return 0;
-    // Пропускаем trailing whitespace
     while (*end && isspace((unsigned char)*end)) end++;
     if (*end != '\0') return 0;
 
@@ -43,27 +43,26 @@ static int __sk__num_parse(const char* s, long long* out) {
 }
 
 // Форматирует число в строку с указанным префиксом.
-// out: "hex", "bin", "oct", "dec" (или "decimal")
-static char* __sk__num_format(long long n, const char* out) {
+// base: "hex", "bin", "oct", "dec" (или "decimal", "h", "b", "o", "d").
+static char* __sk__num_format(long long n, const char* base) {
     char* buf = malloc(80);
     if (!buf) return NULL;
 
-    if (!out || strcmp(out, "dec") == 0 || strcmp(out, "decimal") == 0) {
+    if (!base || strcmp(base, "dec") == 0 || strcmp(base, "decimal") == 0 || strcmp(base, "d") == 0) {
         snprintf(buf, 80, "%lld", n);
         return buf;
     }
 
     if (n < 0) {
-        // Отрицательные: для hex/bin/oct используем decimal
         snprintf(buf, 80, "%lld", n);
         return buf;
     }
 
-    if (strcmp(out, "hex") == 0 || strcmp(out, "h") == 0) {
-        snprintf(buf, 80, "0x%llx", n);
+    if (strcmp(base, "hex") == 0 || strcmp(base, "h") == 0) {
+        snprintf(buf, 80, "0x%llx", (unsigned long long)n);
         return buf;
     }
-    if (strcmp(out, "bin") == 0 || strcmp(out, "b") == 0) {
+    if (strcmp(base, "bin") == 0 || strcmp(base, "b") == 0) {
         char tmp[65];
         int i = 0;
         if (n == 0) { tmp[i++] = '0'; }
@@ -77,39 +76,40 @@ static char* __sk__num_format(long long n, const char* out) {
         buf[j] = '\0';
         return buf;
     }
-    if (strcmp(out, "oct") == 0 || strcmp(out, "o") == 0) {
-        snprintf(buf, 80, "0o%llo", n);
+    if (strcmp(base, "oct") == 0 || strcmp(base, "o") == 0) {
+        snprintf(buf, 80, "0o%llo", (unsigned long long)n);
         return buf;
     }
 
-    // fallback — decimal
     snprintf(buf, 80, "%lld", n);
     return buf;
 }
 ~~~
 
-/* === Парсинг числа из строки === */
+/* === Парсинг числа из строки / любого значения === */
 
-// toNum(value, out) — приводит значение к числу.
+// toNum(value) — приводит значение к числу (int).
 // value может быть: int, float, double, bool, char, string (с префиксом или без).
-// out: "decimal", "hex", "bin", "oct", "dec", "h", "b", "o".
-// Возвращает строку (с префиксом) — потому что, например, 255 в hex → "0xff".
-string toNum(any value, string out) {
+// Возвращает int. При ошибке — бросает NumberFormatError.
+int toNum(any value) {
   includeC ~~~
     if (value.type == 6) {
-        return sk_string_new("null");
+        NumberFormatError* err = malloc(sizeof(NumberFormatError));
+        err->__type = "Error.NumberFormatError";
+        err->msg = sk_string_new("Cannot convert null to number.");
+        sk_throw(err, "<builtin:std/number>", 0, 0);
     }
 
     long long n = 0;
     int ok = 0;
 
     switch (value.type) {
-        case 0: n = value.data.i; ok = 1; break;       // int
-        case 2: n = (long long)value.data.f; ok = 1; break; // float
-        case 3: n = (long long)value.data.d; ok = 1; break; // double
+        case 0: n = value.data.i; ok = 1; break;            // int
+        case 2: n = (long long)value.data.f; ok = 1; break;  // float
+        case 3: n = (long long)value.data.d; ok = 1; break;  // double
         case 4: n = value.data.b ? 1 : 0; ok = 1; break;     // bool
         case 7: n = (long long)(unsigned char)value.data.i; ok = 1; break; // char
-        case 1: {                                       // string
+        case 1: {                                            // string
             if (__sk__num_parse(value.data.s, &n)) { ok = 1; }
             break;
         }
@@ -122,7 +122,46 @@ string toNum(any value, string out) {
         sk_throw(err, "<builtin:std/number>", 0, 0);
     }
 
-    char* result = __sk__num_format(n, out.__is_null ? "dec" : out.value);
+    return sk_int_new((int)n);
+  ~~~
+  return 0
+}
+
+/* === Форматирование числа в строку === */
+
+// format(value, base) — форматирует число в строку с указанным префиксом.
+// value: int (или любое значение, приводимое к int).
+// base: "hex", "bin", "oct", "dec" (или "h", "b", "o", "d", "decimal").
+// Возвращает string с префиксом (например, 255 → "0xff").
+string format(any value, string base) {
+  includeC ~~~
+    if (value.type == 6) {
+        return sk_string_new("null");
+    }
+
+    long long n = 0;
+    int ok = 0;
+
+    switch (value.type) {
+        case 0: n = value.data.i; ok = 1; break;
+        case 2: n = (long long)value.data.f; ok = 1; break;
+        case 3: n = (long long)value.data.d; ok = 1; break;
+        case 4: n = value.data.b ? 1 : 0; ok = 1; break;
+        case 7: n = (long long)(unsigned char)value.data.i; ok = 1; break;
+        case 1: {
+            if (__sk__num_parse(value.data.s, &n)) { ok = 1; }
+            break;
+        }
+    }
+
+    if (!ok) {
+        NumberFormatError* err = malloc(sizeof(NumberFormatError));
+        err->__type = "Error.NumberFormatError";
+        err->msg = sk_string_new("Cannot format non-numeric value.");
+        sk_throw(err, "<builtin:std/number>", 0, 0);
+    }
+
+    char* result = __sk__num_format(n, base.__is_null ? "dec" : base.value);
     if (!result) {
         return sk_string_new("");
     }

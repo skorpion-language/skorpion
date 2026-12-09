@@ -13,6 +13,9 @@ new SqrtFromNumLessZeroError{} inherit Error
 new BadRootDegreeError{} inherit Error
 new DomainError{} inherit Error
 
+const double E = 2.71828182845904523536
+const double PI = 3.14159265358979323846
+
 /* ============================
    Helpers
    ============================ */
@@ -453,20 +456,6 @@ T<int,float,double> trunc(T<int,float,double> a) {
 /* ============================
    Constants
    ============================ */
-
-double pi() {
-  includeC ~~~
-    return sk_double_new(3.14159265358979323846);
-  ~~~
-  return 0.0
-}
-
-double e() {
-  includeC ~~~
-    return sk_double_new(2.71828182845904523536);
-  ~~~
-  return 0.0
-}
 
 double inf() {
   includeC ~~~

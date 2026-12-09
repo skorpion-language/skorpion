@@ -92,7 +92,7 @@ func expectErrorInfo(tt TokenType) (string, string) {
 
 func (p *Parser) isType(token Token) bool {
 	switch token.Literal {
-	case "void", "int", "string", "float", "double", "bool", "char", "arr", "dict", "any", "T":
+	case "void", "int", "uwee", "wee", "long", "string", "float", "double", "bool", "char", "arr", "dict", "any", "T":
 		return true
 	}
 	return false

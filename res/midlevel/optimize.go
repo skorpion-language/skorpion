@@ -338,6 +338,14 @@ func (o *Optimizer) optimizeBinary(bin *front.BinaryExpr) front.Node {
 	return bin
 }
 
+func hasIntSuffix(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	last := s[len(s)-1]
+	return last == 'u' || last == 'U' || last == 'w' || last == 'W' || last == 'l' || last == 'L'
+}
+
 func (o *Optimizer) tryFoldConstants(bin *front.BinaryExpr) front.Node {
 	leftNum, leftIsNum := bin.Left.(*front.Number)
 	rightNum, rightIsNum := bin.Right.(*front.Number)
@@ -352,6 +360,9 @@ func (o *Optimizer) tryFoldConstants(bin *front.BinaryExpr) front.Node {
 
 	// Числа
 	if leftIsNum && rightIsNum {
+		if hasIntSuffix(leftNum.Value) || hasIntSuffix(rightNum.Value) {
+			return nil // не сворачиваем uwee/wee/long
+		}
 		leftVal := numberParseFloat(leftNum.Value)
 		rightVal := numberParseFloat(rightNum.Value)
 
