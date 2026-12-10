@@ -56,7 +56,8 @@ import (
 //   2  Import         Position, string Path, string Alias, bool All, bool IsLib
 //   3  Function       Position, Position NamePos, string Name, string ReturnType,
 //                     []string ReturnUnion, []Param, Block Body,
-//                     bool IsExport, bool IsAsync, string File
+//                     bool IsExport, bool IsAsync, string File,
+//                     string Module, bool Deprecated, string DeprecatedTip
 //   4  Param          Position, string Name, string Type, string CurrentType,
 //                     ?Node DefaultValue, bool IsVariadic
 //   5  Block          Position, []Node Statements
@@ -67,7 +68,7 @@ import (
 //  10  ArrayLength    Position, string Name
 //  11  ArrayAdd       Position, string Name, Node Elem
 //  12  DictLiteral    Position, []DictElement Elements
-//  13  DictElement    Position, string Key, Node Value
+//  13  DictElement    Position, string Key, bool IsStringKey, Node Value
 //  14  DictIndex      Position, string Object, Node Key
 //  15  VarDecl        Position, string Name, string Type, string CurrentType,
 //                     string ElemType, ?Node Expr, bool IsArray, bool IsConst
@@ -98,7 +99,7 @@ import (
 //  36  IknowIdoBlock  Position, Block Body
 //  37  UnicodeLiteral Position, uvarint Codepoint (uint32)
 //  38  ErrorDecl      Position, string Name, []ErrorField Fields,
-//                     string Parent, bool IsNew, string Module
+//                     string Parent, string Module
 //  39  ErrorField     Position, string Name, string Type, ?Node DefaultValue
 //  40  ErrorInstance  Position, string TypeName,
 //                     map<string,Node> Fields (отсортировано по ключу)
@@ -127,12 +128,10 @@ import (
 // Версия формата .sklib.
 //
 //   - Версия формата .sklib.
-//   - 1 — gob (не поддерживается)
-//   - 2 — собственный бинарный формат (без GlobalVars)
-//   - 3 — + Program.GlobalVars и VarDecl.IsExport
+//   - 1 — До релиза статично 1
 //
 // Увеличивайте при любых несовместимых изменениях структуры.
-const SKLibFormatVersion = 1
+const SKLibFormatVersion = 4
 
 // sklibMagic — магические байты в начале .sklib.
 var sklibMagic = []byte{'S', 'K', 'L', 'B'}
@@ -310,6 +309,9 @@ func (w *binWriter) node(n Node) error {
 		w.bool(v.IsExport)
 		w.bool(v.IsAsync)
 		w.str(v.File)
+		w.str(v.Module)
+		w.bool(v.Deprecated)
+		w.str(v.DeprecatedTip)
 		return nil
 	case *Param:
 		w.u8(tagParam)
@@ -385,6 +387,7 @@ func (w *binWriter) node(n Node) error {
 		w.u8(tagDictElement)
 		w.pos(v.Position)
 		w.str(v.Key)
+		w.bool(v.IsStringKey)
 		return w.node(v.Value)
 	case *DictIndex:
 		w.u8(tagDictIndex)
@@ -1187,6 +1190,15 @@ func (r *binReader) functionNode() (*Function, error) {
 	if f.File, err = r.str(); err != nil {
 		return nil, err
 	}
+	if f.Module, err = r.str(); err != nil {
+		return nil, err
+	}
+	if f.Deprecated, err = r.bool(); err != nil {
+		return nil, err
+	}
+	if f.DeprecatedTip, err = r.str(); err != nil {
+		return nil, err
+	}
 	return f, nil
 }
 
@@ -1360,6 +1372,9 @@ func (r *binReader) dictElementNode() (*DictElement, error) {
 	}
 	d := &DictElement{Position: pos}
 	if d.Key, err = r.str(); err != nil {
+		return nil, err
+	}
+	if d.IsStringKey, err = r.bool(); err != nil {
 		return nil, err
 	}
 	if d.Value, err = r.node(); err != nil {

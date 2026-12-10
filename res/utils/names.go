@@ -66,6 +66,20 @@ func TempVarName(funcName string, counter int) string {
 	return "v_" + fmt.Sprintf("%x", h[:8])
 }
 
+// CFunctionNameHashed — уникальное C-имя Sk-функции по модулю и имени.
+// main → main. Runtime/C-хелперы сюда НЕ попадают (для них CFunctionName).
+func CFunctionNameHashed(module, name string) string {
+	if name == "main" {
+		return "main"
+	}
+	key := name
+	if module != "" {
+		key = module + "." + name
+	}
+	h := sha256.Sum256([]byte(key))
+	return "fn_" + fmt.Sprintf("%x", h[:8])
+}
+
 // ============================================================================
 // Файлы библиотек и пакетов
 // ============================================================================

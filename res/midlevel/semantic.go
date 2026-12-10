@@ -56,64 +56,61 @@ func (sa *SemanticAnalyzer) registerImportedFunctions() {
 	if sa.ImportManager == nil {
 		return
 	}
-
-	allFunctions := sa.ImportManager.GetAllFunctions()
-	for _, fn := range allFunctions {
+	for _, fn := range sa.ImportManager.GetAllFunctions() {
 		if !front.IsExportable(fn) {
 			continue
 		}
-		if _, exists := sa.ImportedFuncs[fn.Name]; !exists {
-			sa.ImportedFuncs[fn.Name] = fn
-		}
 		for _, imp := range sa.Program.Imports {
-			var key string
-			if imp.Alias != "" {
-				key = imp.Alias + "." + fn.Name
-			} else if imp.All {
-				key = fn.Name
-			} else {
-				moduleName := front.GetModuleName(imp.Path)
-				key = moduleName + "." + fn.Name
+			if !sa.importProvidesFunc(imp, fn) {
+				continue
 			}
+			key := sa.importQualifier(imp) + "." + fn.Name
 			if _, exists := sa.ImportedFuncs[key]; !exists {
 				sa.ImportedFuncs[key] = fn
+			}
+			if imp.All {
+				if _, exists := sa.ImportedFuncs[fn.Name]; !exists {
+					sa.ImportedFuncs[fn.Name] = fn
+				}
 			}
 		}
 	}
 }
 
-func (sa *SemanticAnalyzer) resolveFunction(name string) *front.Function {
-	debug.Debug("resolveFunction: %s", name)
+func (sa *SemanticAnalyzer) importQualifier(imp *front.Import) string {
+	if imp.Alias != "" {
+		return imp.Alias
+	}
+	return front.GetModuleName(imp.Path)
+}
 
+func (sa *SemanticAnalyzer) importProvidesFunc(imp *front.Import, fn *front.Function) bool {
+	if imp == nil || fn == nil {
+		return false
+	}
+	if sa.ImportManager != nil && sa.ImportManager.ModuleProvidesFunc(imp.Path, fn) {
+		return true
+	}
+	return fn.File == "<builtin:"+imp.Path+">"
+}
+
+func (sa *SemanticAnalyzer) resolveFunction(name string) *front.Function {
+	if strings.Contains(name, ".") {
+		if fn, ok := sa.ImportedFuncs[name]; ok {
+			return fn
+		}
+	}
+	simple := name
+	if i := strings.LastIndex(simple, "."); i >= 0 {
+		simple = simple[i+1:]
+	}
 	for _, fn := range sa.Program.Functions {
-		if fn.Name == name {
+		if fn.Name == simple {
 			return fn
 		}
 	}
-	if fn, ok := sa.ImportedFuncs[name]; ok {
+	if fn, ok := sa.ImportedFuncs[simple]; ok {
 		return fn
-	}
-	simpleName := name
-	if idx := strings.LastIndex(simpleName, "."); idx >= 0 {
-		simpleName = simpleName[idx+1:]
-	}
-	for _, fn := range sa.Program.Functions {
-		if fn.Name == simpleName {
-			return fn
-		}
-	}
-	if fn, ok := sa.ImportedFuncs[simpleName]; ok {
-		return fn
-	}
-	for _, fn := range sa.ImportedFuncs {
-		if fn.Name == simpleName {
-			return fn
-		}
-	}
-	for _, fn := range sa.Program.AllFunctions {
-		if fn.Name == simpleName {
-			return fn
-		}
 	}
 	return nil
 }
@@ -551,21 +548,13 @@ func (sa *SemanticAnalyzer) analyzeBlock(block *front.Block, isFunctionBody bool
 
 // analyzeStatement — statement-level CallExpr: fire-and-forget разрешён для async.
 func (sa *SemanticAnalyzer) analyzeStatement(stmt front.Node) {
-	// notready в statement-позиции — ошибка (если это не сравнение и т.п.).
 	if isNotReady(stmt) {
-		sa.addError("0598",
-			"Expected statement, got 'notready' literal",
+		sa.addError("0598", "Expected statement, got 'notready' literal",
 			stmt.GetLine(), stmt.GetColumn(), sa.CurrentFile)
 		return
 	}
-
 	if call, ok := stmt.(*front.CallExpr); ok {
-		simpleName := call.Name
-		if strings.Contains(simpleName, ".") {
-			simpleName = simpleName[strings.LastIndex(simpleName, ".")+1:]
-		}
-		if target := sa.resolveFunction(simpleName); target != nil && target.IsAsync {
-			// fire-and-forget: не присваиваем, но аргументы проверяем.
+		if target := sa.resolveFunction(sa.callLookupName(call)); target != nil && target.IsAsync {
 			sa.analyzeCallArgs(call.Name, call.Args, target, call.GetLine(), call.GetColumn())
 			return
 		}
@@ -867,6 +856,12 @@ func (sa *SemanticAnalyzer) analyzeVarDecl(decl *front.VarDecl) front.Node {
 			return decl
 		}
 
+		declElem := decl.ElemType
+		if declElem == "" {
+			declElem = "any"
+		}
+		declType := "arr[" + declElem + "]"
+
 		if decl.Expr != nil {
 			if arrLit, ok := decl.Expr.(*front.ArrayLiteral); ok {
 				expectedElemType := decl.ElemType
@@ -912,10 +907,19 @@ func (sa *SemanticAnalyzer) analyzeVarDecl(decl *front.VarDecl) front.Node {
 				for _, elem := range arrLit.Elements {
 					sa.analyzeNode(elem)
 				}
+			} else {
+				exprType := sa.analyzeExpressionAndGetType(decl.Expr)
+				if exprType != "" && exprType != "void" && exprType != "any" {
+					if !utils.IsArrayType(exprType) || !sa.arrayArgCompatible(declType, exprType) {
+						sa.addError("1507",
+							fmt.Sprintf("Type mismatch: cannot assign '%s' to '%s'", exprType, declType),
+							decl.Expr.GetLine(), decl.Expr.GetColumn(), sa.CurrentFile)
+					}
+				}
 			}
 		}
 
-		sym := sa.CurrentScope.Define(decl.Name, SYM_VARIABLE, decl.Type, false)
+		sym := sa.CurrentScope.Define(decl.Name, SYM_VARIABLE, declType, false)
 		sym.IsConst = decl.IsConst
 		return decl
 	}
@@ -1095,6 +1099,16 @@ func (sa *SemanticAnalyzer) analyzeAssign(assign *front.Assign) front.Node {
 				"Cannot assign null to 'any'",
 				assign.GetLine(), assign.GetColumn(), sa.CurrentFile)
 			return assign
+		}
+		return assign
+	}
+
+	if utils.IsArrayType(sym.Type) && utils.IsArrayType(exprType) {
+		if !sa.arrayArgCompatible(sym.Type, exprType) {
+			sa.addError("1510",
+				fmt.Sprintf("Type mismatch: cannot assign '%s' to '%s' (variable '%s')",
+					exprType, sym.Type, assign.Name),
+				assign.GetLine(), assign.GetColumn(), sa.CurrentFile)
 		}
 		return assign
 	}
@@ -1499,6 +1513,15 @@ func (sa *SemanticAnalyzer) analyzeReturn(ret *front.ReturnStmt) front.Node {
 		if exprType == "void" {
 			return ret
 		}
+		if utils.IsArrayType(sa.CurrentFunction.ReturnType) && utils.IsArrayType(exprType) {
+			if !sa.arrayArgCompatible(sa.CurrentFunction.ReturnType, exprType) {
+				sa.addError("1516",
+					fmt.Sprintf("Return type mismatch: expected '%s', got '%s'",
+						sa.CurrentFunction.ReturnType, exprType),
+					ret.GetLine(), ret.GetColumn(), sa.CurrentFile)
+			}
+			return ret
+		}
 		if sa.CurrentFunction.ReturnType != exprType && exprType != "" {
 			sa.addError("1516", fmt.Sprintf("Return type mismatch: expected '%s', got '%s'",
 				sa.CurrentFunction.ReturnType, exprType),
@@ -1540,12 +1563,24 @@ func (sa *SemanticAnalyzer) checkCallArgType(idx int, arg front.Node, param *fro
 		}
 		return
 	}
+
 	if argType == "void" && paramType == "any" {
 		sa.addError("1552",
 			fmt.Sprintf("Cannot pass null to 'any' parameter %d", idx+1),
 			arg.GetLine(), arg.GetColumn(), sa.CurrentFile)
 		return
 	}
+
+	if utils.IsArrayType(paramType) && utils.IsArrayType(argType) {
+		if !sa.arrayArgCompatible(paramType, argType) {
+			sa.addError("1520",
+				fmt.Sprintf("Argument %d type mismatch: expected '%s', got '%s'",
+					idx+1, paramType, argType),
+				arg.GetLine(), arg.GetColumn(), sa.CurrentFile)
+		}
+		return
+	}
+
 	if argType != paramType && argType != "" && paramType != "any" {
 		sa.addError("1520",
 			fmt.Sprintf("Argument %d type mismatch: expected '%s', got '%s'",
@@ -1674,7 +1709,7 @@ func (sa *SemanticAnalyzer) analyzeCall(call *front.CallExpr) front.Node {
 		return call
 	}
 
-	targetFunc := sa.resolveFunction(simpleName)
+	targetFunc := sa.resolveFunction(sa.callLookupName(call))
 	if targetFunc == nil {
 		sa.addError("1518", fmt.Sprintf("Undefined function '%s'", simpleName),
 			call.GetLine(), call.GetColumn(), sa.CurrentFile)
@@ -2160,26 +2195,8 @@ func (sa *SemanticAnalyzer) getNodeType(node front.Node) string {
 		case "getConfigField":
 			return "any"
 		}
-		for _, fn := range sa.Program.Functions {
-			if fn.Name == simpleName {
-				return fn.ReturnType
-			}
-		}
-		if fn, ok := sa.ImportedFuncs[simpleName]; ok {
+		if fn := sa.resolveFunction(sa.callLookupName(n)); fn != nil {
 			return fn.ReturnType
-		}
-		if fn, ok := sa.ImportedFuncs[n.Name]; ok {
-			return fn.ReturnType
-		}
-		for _, fn := range sa.ImportedFuncs {
-			if fn.Name == simpleName {
-				return fn.ReturnType
-			}
-		}
-		for _, fn := range sa.Program.AllFunctions {
-			if fn.Name == simpleName {
-				return fn.ReturnType
-			}
 		}
 		return ""
 	case *front.FormatExpr:
@@ -2215,6 +2232,18 @@ func (sa *SemanticAnalyzer) getNodeType(node front.Node) string {
 	default:
 		return ""
 	}
+}
+
+// callLookupName — полное имя для резолва: "ar.slice" для модульного вызова,
+// иначе простое имя. Receiver-переменная (obj.method) модулем не считается.
+func (sa *SemanticAnalyzer) callLookupName(call *front.CallExpr) string {
+	if strings.Contains(call.Name, ".") {
+		return call.Name
+	}
+	if call.Receiver != "" && sa.CurrentScope.Resolve(call.Receiver) == nil {
+		return call.Receiver + "." + call.Name
+	}
+	return call.Name
 }
 
 func (sa *SemanticAnalyzer) addError(code, message string, line, col int, file string) {
@@ -2818,38 +2847,48 @@ func (sa *SemanticAnalyzer) analyzeDoWhile(dw *front.DoWhileStmt) front.Node {
 func (sa *SemanticAnalyzer) analyzeAwait(aw *front.AwaitExpr) front.Node {
 	switch e := aw.Expr.(type) {
 	case *front.CallExpr:
-		simpleName := e.Name
-		if strings.Contains(simpleName, ".") {
-			simpleName = simpleName[strings.LastIndex(simpleName, ".")+1:]
-		}
-		target := sa.resolveFunction(simpleName)
-		if target == nil {
-			sa.addError("1518",
-				fmt.Sprintf("Undefined function '%s'", simpleName),
+		lookupName := sa.callLookupName(e)
+		if sa.resolveFunction(lookupName) == nil {
+			sa.addError("1518", fmt.Sprintf("Undefined function '%s'", lookupName),
 				aw.GetLine(), aw.GetColumn(), sa.CurrentFile)
 			return aw
 		}
-		// await над не-async допустим — просто даёт значение.
 		sa.analyzeCall(e)
 	case *front.Ident:
 		sym := sa.CurrentScope.Resolve(e.Name)
 		if sym == nil {
-			sa.addError("1514",
-				fmt.Sprintf("Undefined identifier '%s'", e.Name),
+			sa.addError("1514", fmt.Sprintf("Undefined identifier '%s'", e.Name),
 				aw.GetLine(), aw.GetColumn(), sa.CurrentFile)
 			return aw
 		}
-
 		if sym.Type == "char" {
-			sa.addError("0663",
-				"Cannot await on 'char' variable — 'char' has no notready state",
+			sa.addError("0663", "Cannot await on 'char' variable — 'char' has no notready state",
 				aw.GetLine(), aw.GetColumn(), sa.CurrentFile)
 			return aw
 		}
 	default:
-		sa.addError("0663",
-			"'await' requires a function call or a variable",
+		sa.addError("0663", "'await' requires a function call or a variable",
 			aw.GetLine(), aw.GetColumn(), sa.CurrentFile)
 	}
 	return aw
+}
+
+// arrayArgCompatible — совместимость массива-аргумента с массивом-параметром.
+// Голый "arr" == "arr[any]"; параметр arr[any] принимает любой массив.
+func (sa *SemanticAnalyzer) arrayArgCompatible(paramType, argType string) bool {
+	pe := utils.ParseArrayElemType(paramType)
+	ae := utils.ParseArrayElemType(argType)
+	if pe == "" {
+		pe = "any"
+	}
+	if ae == "" {
+		ae = "any"
+	}
+	if pe == "any" || pe == ae {
+		return true
+	}
+	if utils.IsArrayType(pe) && utils.IsArrayType(ae) {
+		return sa.arrayArgCompatible(pe, ae)
+	}
+	return false
 }

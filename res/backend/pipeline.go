@@ -25,6 +25,8 @@ type Pipeline struct {
 	LoopStack       []LoopLabels
 	ImportManager   *front.ImportManager
 	currentFuncName string
+	currentFunc     *front.Function
+	currentModule   string
 }
 
 type LoopLabels struct {
@@ -78,10 +80,11 @@ func (p *Pipeline) Process() *IRProgram {
 
 	processed := make(map[string]bool)
 	for _, fn := range allFuncs {
-		if processed[fn.Name] {
+		cname := utils.CFunctionNameHashed(fn.Module, fn.Name)
+		if processed[cname] {
 			continue
 		}
-		processed[fn.Name] = true
+		processed[cname] = true
 		p.processFunction(fn)
 	}
 
@@ -467,12 +470,23 @@ func cZeroInitForArrayElem(elemType string) string {
 // ============================================================================
 
 func (p *Pipeline) processFunction(fn *front.Function) {
-	p.TempCounter = 0 // сброс для каждой функции
+	p.TempCounter = 0
 	p.currentFuncName = fn.Name
+	p.currentFunc = fn
+	p.currentModule = fn.Module
+
+	cname := utils.CFunctionNameHashed(fn.Module, fn.Name)
+	if p.IR.FunctionTable == nil {
+		p.IR.FunctionTable = make(map[string]*IRFunctionInfo)
+	}
+	p.IR.FunctionTable[cname] = &IRFunctionInfo{
+		CName: cname, Name: fn.Name, Module: fn.Module,
+		File: fn.File, Line: fn.GetNameLine(),
+	}
 
 	irFn := IRFunction{
 		Name:           fn.Name,
-		CName:          utils.CFunctionName(fn.Name),
+		CName:          cname,
 		ReturnType:     fn.ReturnType,
 		IsExport:       fn.IsExport,
 		IsAsync:        fn.IsAsync,
@@ -538,12 +552,24 @@ func (p *Pipeline) processFunction(fn *front.Function) {
 	p.IR.Functions = append(p.IR.Functions, irFn)
 }
 
-// computeReturnsOwned анализирует IR-инструкции функции и определяет,
-// возвращает ли функция владение результатом.
 func (p *Pipeline) computeReturnsOwned(fn *IRFunction) bool {
-	// Если возвращаемый тип — не heap-тип, ownership не нужен
 	if !isSkHeapType(fn.ReturnType) {
 		return false
+	}
+
+	// Реальный возврат может быть в includeC (Sk-фолбэк — мёртвый код).
+	if skReturnTypeToC(fn.ReturnType) != "" {
+		for _, ins := range fn.Instructions {
+			if ins.Op == OpInlineC && p.cBodyReturnsOwned(ins.Arg1) {
+				return true
+			}
+		}
+	}
+
+	for _, ins := range fn.Instructions {
+		if ins.Op == OpInlineC && ins.Arg1 != "" && p.cBodyReturnsOwned(ins.Arg1) {
+			return true
+		}
 	}
 
 	// Собираем имена параметров
@@ -703,7 +729,7 @@ func (p *Pipeline) processDefer(d *front.DeferStmt, irFn *IRFunction) {
 		funcName = d.CallExpr.Receiver + "." + d.CallExpr.Name
 	}
 
-	targetFunc := p.findFunction(funcName)
+	targetFunc := p.resolveFunction(d.CallExpr.Name, d.CallExpr.Receiver)
 	if targetFunc == nil {
 		errors.NewError("1518",
 			fmt.Sprintf("Undefined function '%s' in defer", funcName),
@@ -761,7 +787,7 @@ func (p *Pipeline) processDefer(d *front.DeferStmt, irFn *IRFunction) {
 
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:       OpDefer,
-		Arg1:     utils.CFunctionName(targetFunc.Name),
+		Arg1:     p.cNameOf(targetFunc),
 		Arg2:     argsStr,
 		Arg3:     strings.Join(argTypes, ","),
 		Metadata: targetFunc.ReturnType,
@@ -774,7 +800,7 @@ func (p *Pipeline) processDefer(d *front.DeferStmt, irFn *IRFunction) {
 func (p *Pipeline) processAwaitExpr(aw *front.AwaitExpr, irFn *IRFunction) IRValue {
 	switch e := aw.Expr.(type) {
 	case *front.CallExpr:
-		targetFunc := p.findFunction(e.Name)
+		targetFunc := p.resolveFunction(e.Name, e.Receiver)
 		if targetFunc == nil {
 			errors.NewError("1518",
 				fmt.Sprintf("Undefined function '%s'", e.Name),
@@ -795,7 +821,7 @@ func (p *Pipeline) processAwaitExpr(aw *front.AwaitExpr, irFn *IRFunction) IRVal
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op:       OpAwaitStart,
 				Arg1:     tmp,
-				Arg2:     e.Name,
+				Arg2:     p.cNameOf(targetFunc),
 				Arg3:     argsStr,
 				Metadata: targetFunc.ReturnType,
 			})
@@ -819,7 +845,7 @@ func (p *Pipeline) processAwaitExpr(aw *front.AwaitExpr, irFn *IRFunction) IRVal
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:       OpAwaitStart,
 			Arg1:     tmp,
-			Arg2:     e.Name,
+			Arg2:     p.cNameOf(targetFunc),
 			Arg3:     argsStr,
 			Metadata: targetFunc.ReturnType,
 		})
@@ -1476,7 +1502,7 @@ func (p *Pipeline) processUnary(unary *front.UnaryExpr, irFn *IRFunction) IRValu
 func (p *Pipeline) processVarDecl(decl *front.VarDecl, irFn *IRFunction) {
 	// === ASYNC: int x = asyncFunc(...) ===
 	if call, ok := decl.Expr.(*front.CallExpr); ok {
-		if targetFunc := p.findFunction(call.Name); targetFunc != nil && targetFunc.IsAsync {
+		if targetFunc := p.resolveFunction(call.Name, call.Receiver); targetFunc != nil && targetFunc.IsAsync {
 			if decl.Type == "void" {
 				// ошибка уже в семантике
 				return
@@ -1492,7 +1518,7 @@ func (p *Pipeline) processVarDecl(decl *front.VarDecl, irFn *IRFunction) {
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op:       OpAwaitStart,
 				Arg1:     decl.Name,
-				Arg2:     call.Name,
+				Arg2:     p.cNameOf(targetFunc),
 				Arg3:     argsStr,
 				Metadata: targetFunc.ReturnType,
 			})
@@ -2872,7 +2898,7 @@ func isUnderscoreIdent(node front.Node) bool {
 }
 
 func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
-	targetFunc := p.findFunction(call.Name)
+	targetFunc := p.resolveFunction(call.Name, call.Receiver)
 
 	simpleName := call.Name
 	if strings.Contains(simpleName, ".") {
@@ -2885,7 +2911,7 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:       OpAwaitStart,
 			Arg1:     "",
-			Arg2:     simpleName,
+			Arg2:     p.cNameOf(targetFunc),
 			Arg3:     argsStr,
 			Metadata: targetFunc.ReturnType,
 		})
@@ -2951,15 +2977,10 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 	}
 
 	argsStr := strings.Join(args, ", ")
-	funcName := call.Name
-	if strings.Contains(funcName, ".") {
-		parts := strings.Split(funcName, ".")
-		funcName = parts[len(parts)-1]
-	}
 
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:     OpCall,
-		Arg1:   p.cNameForFunc(funcName),
+		Arg1:   p.callCName(targetFunc, call.Name),
 		Arg2:   argsStr,
 		Line:   call.GetLine(),
 		Column: call.GetColumn(),
@@ -2998,7 +3019,7 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 		simpleName = parts[len(parts)-1]
 	}
 
-	if targetFunc := p.findFunction(simpleName); targetFunc != nil && targetFunc.IsAsync {
+	if targetFunc := p.resolveFunction(call.Name, call.Receiver); targetFunc != nil && targetFunc.IsAsync {
 		if targetFunc.ReturnType == "void" {
 			// async void в expression-позиции — семантика уже поймала бы.
 			return IRValue{Type: "void", Var: ""}
@@ -3014,7 +3035,7 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:       OpAwaitStart,
 			Arg1:     tmp,
-			Arg2:     simpleName,
+			Arg2:     p.cNameOf(targetFunc),
 			Arg3:     argsStr,
 			Metadata: targetFunc.ReturnType,
 		})
@@ -3083,7 +3104,7 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 		return p.processDetruncate(args, irFn)
 	}
 
-	targetFunc := p.findFunction(simpleName)
+	targetFunc := p.resolveFunction(call.Name, call.Receiver)
 
 	argsStr := []string{}
 	if targetFunc != nil {
@@ -3145,21 +3166,8 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 	argsJoined := strings.Join(argsStr, ", ")
 
 	returnType := "int"
-	found := false
-	for _, fn := range p.Program.Functions {
-		if fn.Name == simpleName {
-			returnType = fn.ReturnType
-			found = true
-			break
-		}
-	}
-	if !found {
-		for _, fn := range p.Program.AllFunctions {
-			if fn.Name == simpleName {
-				returnType = fn.ReturnType
-				break
-			}
-		}
+	if targetFunc != nil {
+		returnType = targetFunc.ReturnType
 	}
 
 	result := p.newTemp()
@@ -3167,7 +3175,7 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:         OpCall,
 		Result:     result,
-		Arg1:       p.cNameForFunc(simpleName),
+		Arg1:       p.callCName(targetFunc, call.Name),
 		Arg2:       argsJoined,
 		ReturnType: returnType,
 		Line:       call.GetLine(),
@@ -3284,31 +3292,7 @@ func (p *Pipeline) prepareArg(argExpr front.Node, paramType string, irFn *IRFunc
 }
 
 func (p *Pipeline) findFunction(name string) *front.Function {
-	for _, fn := range p.Program.Functions {
-		if fn.Name == name {
-			return fn
-		}
-	}
-	for _, fn := range p.Program.AllFunctions {
-		if fn.Name == name {
-			return fn
-		}
-	}
-	if strings.Contains(name, ".") {
-		parts := strings.Split(name, ".")
-		simpleName := parts[len(parts)-1]
-		for _, fn := range p.Program.Functions {
-			if fn.Name == simpleName {
-				return fn
-			}
-		}
-		for _, fn := range p.Program.AllFunctions {
-			if fn.Name == simpleName {
-				return fn
-			}
-		}
-	}
-	return nil
+	return p.resolveFunction(name, "")
 }
 
 // ============================================================================
@@ -4007,12 +3991,7 @@ func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 	case *front.AwaitExpr:
 		switch e := n.Expr.(type) {
 		case *front.CallExpr:
-			simpleName := e.Name
-			if strings.Contains(simpleName, ".") {
-				parts := strings.Split(simpleName, ".")
-				simpleName = parts[len(parts)-1]
-			}
-			if fn := p.findFunction(simpleName); fn != nil {
+			if fn := p.resolveFunction(e.Name, e.Receiver); fn != nil {
 				return fn.ReturnType
 			}
 		case *front.Ident:
@@ -4186,15 +4165,8 @@ func (p *Pipeline) getExprType(expr front.Node, irFn *IRFunction) string {
 		case "getConfigField":
 			return "any"
 		}
-		for _, fn := range p.Program.Functions {
-			if fn.Name == simpleName {
-				return fn.ReturnType
-			}
-		}
-		for _, fn := range p.Program.AllFunctions {
-			if fn.Name == simpleName {
-				return fn.ReturnType
-			}
+		if fn := p.resolveFunction(n.Name, n.Receiver); fn != nil {
+			return fn.ReturnType
 		}
 		return ""
 	case *front.TypeOf:
@@ -4260,8 +4232,8 @@ func (p *Pipeline) cNameForFunc(name string) string {
 	if _, isC := p.IR.CFunctionOwnership[name]; isC {
 		return name
 	}
-	if fn := p.findFunction(name); fn != nil {
-		return utils.CFunctionName(fn.Name)
+	if fn := p.resolveFunction(name, ""); fn != nil {
+		return p.cNameOf(fn)
 	}
 	return utils.CFunctionName(name)
 }
@@ -4491,7 +4463,7 @@ func (p *Pipeline) processRange(r *front.RangeExpr, irFn *IRFunction) IRValue {
 }
 
 func (p *Pipeline) processCallRange(call *front.CallRangeExpr, irFn *IRFunction) IRValue {
-	targetFunc := p.findFunction(call.Name)
+	targetFunc := p.resolveFunction(call.Name, "")
 	if targetFunc == nil {
 		return IRValue{Type: "int", Var: p.zeroOf("int", irFn)}
 	}
@@ -4516,18 +4488,12 @@ func (p *Pipeline) processCallRange(call *front.CallRangeExpr, irFn *IRFunction)
 
 	argsStr := strings.Join(args, ", ")
 
-	funcName := call.Name
-	if strings.Contains(funcName, ".") {
-		parts := strings.Split(funcName, ".")
-		funcName = parts[len(parts)-1]
-	}
-
 	result := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: targetFunc.ReturnType, Name: result})
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:         OpCall,
 		Result:     result,
-		Arg1:       p.cNameForFunc(funcName),
+		Arg1:       p.cNameOf(targetFunc),
 		Arg2:       argsStr,
 		ReturnType: targetFunc.ReturnType,
 		Line:       call.GetLine(),
@@ -4567,17 +4533,165 @@ func (p *Pipeline) crash(msg string, line, col int, file string) {
 	os.Exit(70)
 }
 
-// analyzeAllCFunctions парсит GlobalIncludeC и для каждой C-функции
-// определяет, возвращает ли она владение.
 func (p *Pipeline) analyzeAllCFunctions() {
 	code := p.IR.GlobalIncludeC
 	if code == "" {
 		return
 	}
-
-	for _, fn := range extractCFunctions(code) {
-		p.IR.CFunctionOwnership[fn.Name] = p.analyzeOwnership(fn)
+	fns := extractCFunctions(code)
+	// Фикспойнт: владение распространяется по цепочкам вызовов
+	// (__sk__json_parse -> __sk__json_parse_value -> __sk__json_parse_object),
+	// поэтому порядок не важен. Владение монотонно (false -> true) — сходится.
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			owned := p.analyzeOwnership(fn)
+			if prev, ok := p.IR.CFunctionOwnership[fn.Name]; !ok || prev != owned {
+				p.IR.CFunctionOwnership[fn.Name] = owned
+				changed = true
+			}
+		}
 	}
+}
+
+func (p *Pipeline) analyzeOwnership(fn cFunction) bool {
+	if !isCHeapType(fn.ReturnType) {
+		return false
+	}
+	return p.cBodyReturnsOwned(fn.Body)
+}
+
+// skReturnTypeToC — Skorpion-тип возвращаемого значения в C-тип
+// (для анализа inline C). Пустая строка = не heap.
+func skReturnTypeToC(t string) string {
+	if utils.IsArrayType(t) {
+		return "sk_arr"
+	}
+	switch t {
+	case "string":
+		return "sk_string"
+	case "dict":
+		return "sk_dict_ref"
+	case "any":
+		return "sk_any"
+	}
+	return ""
+}
+
+// cBodyReturnsOwned — возвращает ли C-тело владеющее значение:
+// прямой аллокатор в return, возврат владеющей локальной переменной
+// или возврат результата вызова владеющей функции.
+func (p *Pipeline) cBodyReturnsOwned(body string) bool {
+	owned := p.cOwnedLocals(body)
+	for _, expr := range extractCReturns(body) {
+		expr = strings.TrimSpace(expr)
+		if expr == "" {
+			continue
+		}
+		if containsAllocator(expr) {
+			return true
+		}
+		if owned[expr] {
+			return true
+		}
+		if p.cExprCallsOwnedFunc(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+// cExprCallsOwnedFunc — expr вида "name(...)" и name владеющая функция.
+func (p *Pipeline) cExprCallsOwnedFunc(expr string) bool {
+	paren := strings.Index(expr, "(")
+	if paren <= 0 {
+		return false
+	}
+	name := strings.TrimSpace(expr[:paren])
+	if fields := strings.Fields(name); len(fields) > 0 {
+		name = fields[len(fields)-1]
+	}
+	if !isPlainCIdent(name) {
+		return false
+	}
+	owned, ok := p.IR.CFunctionOwnership[name]
+	return ok && owned
+}
+
+func isPlainCIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isIdentChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// cOwnedLocals — локальные переменные C-тела, владеющие heap-памятью.
+// Источники владения: аллокатор в инициализаторе, вызов владеющей функции,
+// присваивание от другой владеющей локальной (фикспойнт).
+func (p *Pipeline) cOwnedLocals(body string) map[string]bool {
+	owned := make(map[string]bool)
+	heapPrefixes := []string{
+		"sk_any ", "sk_string ", "sk_arr ", "sk_dict_ref ",
+		"sk_array* ", "sk_array *", "sk_dict* ", "sk_dict *", "char* ", "char *",
+	}
+	for _, t := range heapPrefixes {
+		idx := 0
+		for idx < len(body) {
+			pos := strings.Index(body[idx:], t)
+			if pos < 0 {
+				break
+			}
+			pos += idx
+			idx = pos + len(t)
+			if pos > 0 && isIdentChar(body[pos-1]) {
+				continue
+			}
+			rest := body[idx:]
+			eq := strings.Index(rest, "=")
+			semi := strings.Index(rest, ";")
+			if eq < 0 || semi < 0 || eq > semi {
+				continue
+			}
+			name := strings.TrimSpace(rest[:eq])
+			if !isPlainCIdent(name) {
+				continue
+			}
+			init := strings.TrimSpace(rest[eq+1 : semi])
+			if containsAllocator(init) || p.cExprCallsOwnedFunc(init) {
+				owned[name] = true
+			}
+		}
+	}
+	// Фикспойнт по простым присваиваниям: name = expr;
+	for changed := true; changed; {
+		changed = false
+		for _, line := range strings.Split(body, "\n") {
+			stmt := strings.TrimSpace(line)
+			if !strings.HasSuffix(stmt, ";") {
+				continue
+			}
+			stmt = strings.TrimSuffix(stmt, ";")
+			eq := strings.Index(stmt, "=")
+			if eq <= 0 {
+				continue
+			}
+			name := strings.TrimSpace(stmt[:eq])
+			if !isPlainCIdent(name) || owned[name] {
+				continue
+			}
+			init := strings.TrimSpace(stmt[eq+1:])
+			if containsAllocator(init) || p.cExprCallsOwnedFunc(init) || owned[init] {
+				owned[name] = true
+				changed = true
+			}
+		}
+	}
+	return owned
 }
 
 type cFunction struct {
@@ -4625,37 +4739,36 @@ func extractCFunctions(code string) []cFunction {
 	return result
 }
 
-// parseCFunctionHeader читает `<ret_type> <name>(<args>)` и возвращает
-// позицию после `)`.
 func parseCFunctionHeader(code string, i int) (retType, name string, afterArgs int, ok bool) {
-	// 1. Читаем ret_type (одно или несколько слов, разделённых пробелами/звёздочками)
-	typeStart := i
-	for i < len(code) && (isIdentChar(code[i]) || code[i] == ' ' || code[i] == '*' || code[i] == '_') {
+	// 1. Читаем всё до '(' — это «рет-тип + имя».
+	start := i
+	for i < len(code) {
+		if code[i] == '(' {
+			break
+		}
+		if code[i] == ';' || code[i] == '{' || code[i] == '}' || code[i] == '=' {
+			return "", "", 0, false
+		}
 		i++
 	}
-	retType = strings.TrimSpace(code[typeStart:i])
-	if retType == "" || isCKeyword(retType) {
+	if i >= len(code) {
 		return "", "", 0, false
 	}
-
-	// 2. Читаем имя функции
-	i = skipCFiller(code, i)
-	nameStart := i
-	for i < len(code) && isIdentChar(code[i]) {
-		i++
+	head := code[start:i]
+	// 2. Имя — последний идентификатор перед '('.
+	j := len(head)
+	for j > 0 && isIdentChar(head[j-1]) {
+		j--
 	}
-	name = code[nameStart:i]
+	name = head[j:]
 	if name == "" {
 		return "", "", 0, false
 	}
-
-	// 3. Проверяем, что дальше `(`
-	i = skipCFiller(code, i)
-	if i >= len(code) || code[i] != '(' {
+	retType = strings.TrimSpace(head[:j])
+	if retType == "" || isCKeyword(retType) {
 		return "", "", 0, false
 	}
-
-	// 4. Пропускаем аргументы до парной `)`
+	// 3. Пропускаем аргументы до парной ')'.
 	depth := 0
 	for i < len(code) {
 		if code[i] == '(' {
@@ -4669,13 +4782,11 @@ func parseCFunctionHeader(code string, i int) (retType, name string, afterArgs i
 		}
 		i++
 	}
-
-	// 5. Пропускаем до `{`
+	// 4. Дальше должен идти '{'.
 	i = skipCFiller(code, i)
 	if i >= len(code) || code[i] != '{' {
 		return "", "", 0, false
 	}
-
 	return retType, name, i, true
 }
 
@@ -4748,31 +4859,71 @@ func isCKeyword(s string) bool {
 	return keywords[s]
 }
 
-// analyzeOwnership анализирует C-функцию и говорит, возвращает ли она владение.
-func (p *Pipeline) analyzeOwnership(fn cFunction) bool {
-	// Если возвращаемый тип — не heap-тип, ownership не нужен
-	if !isCHeapType(fn.ReturnType) {
-		return false
-	}
-
-	// Ищем все return-выражения в теле
-	returns := extractCReturns(fn.Body)
-	for _, expr := range returns {
-		if containsAllocator(expr) {
-			return true
+func (p *Pipeline) ownedCLocals(body string) map[string]bool {
+	owned := make(map[string]bool)
+	for _, t := range []string{"sk_any", "sk_string", "sk_arr", "sk_dict_ref"} {
+		prefix := t + " "
+		idx := 0
+		for idx < len(body) {
+			pos := strings.Index(body[idx:], prefix)
+			if pos < 0 {
+				break
+			}
+			pos += idx
+			idx = pos + len(prefix)
+			if pos > 0 && isIdentChar(body[pos-1]) {
+				continue
+			}
+			rest := body[idx:]
+			eq := strings.Index(rest, "=")
+			semi := strings.Index(rest, ";")
+			if eq < 0 || semi < 0 || eq > semi {
+				continue
+			}
+			name := strings.TrimSpace(rest[:eq])
+			if !isPlainIdent(name) {
+				continue
+			}
+			init := strings.TrimSpace(rest[eq+1 : semi])
+			if containsAllocator(init) || p.initCallsOwned(init) {
+				owned[name] = true
+			}
 		}
 	}
-	return false
+	return owned
 }
 
-// isCHeapType — возвращает ли C-тип владение (если он heap).
+func (p *Pipeline) initCallsOwned(init string) bool {
+	paren := strings.Index(init, "(")
+	if paren <= 0 {
+		return false
+	}
+	name := strings.TrimSpace(init[:paren])
+	if !isPlainIdent(name) {
+		return false
+	}
+	return p.callReturnsOwned(name)
+}
+
+func isPlainIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isIdentChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func isCHeapType(cType string) bool {
-	// Убираем звёздочки и const
 	t := strings.TrimSpace(cType)
+	t = strings.TrimPrefix(t, "static")
+	t = strings.TrimSpace(t)
 	t = strings.ReplaceAll(t, "*", "")
 	t = strings.ReplaceAll(t, "const ", "")
 	t = strings.TrimSpace(t)
-
 	return t == "sk_string" || t == "sk_arr" || t == "sk_dict_ref" || t == "sk_any"
 }
 
@@ -4850,4 +5001,90 @@ func containsAllocator(expr string) bool {
 		}
 	}
 	return false
+}
+
+func (p *Pipeline) cNameOf(fn *front.Function) string {
+	return utils.CFunctionNameHashed(fn.Module, fn.Name)
+}
+
+// callCName — C-имя для вызова: зарезолвленная Sk-функция либо raw C-хелпер.
+func (p *Pipeline) callCName(fn *front.Function, rawName string) string {
+	if fn != nil {
+		return p.cNameOf(fn)
+	}
+	simple := rawName
+	if i := strings.LastIndex(simple, "."); i >= 0 {
+		simple = simple[i+1:]
+	}
+	return p.cNameForFunc(simple)
+}
+
+func (p *Pipeline) resolveFunction(name, receiver string) *front.Function {
+	qual := name
+	if receiver != "" && !strings.Contains(name, ".") {
+		qual = receiver + "." + name
+	}
+	if idx := strings.LastIndex(qual, "."); idx >= 0 {
+		alias := qual[:idx]
+		simple := qual[idx+1:]
+		for _, imp := range p.Program.Imports {
+			a := imp.Alias
+			if a == "" {
+				a = front.GetModuleName(imp.Path)
+			}
+			if a != alias {
+				continue
+			}
+			if fn := p.findInImport(imp, simple); fn != nil {
+				return fn
+			}
+		}
+		name = simple
+	}
+	// Свои функции пользователя (у них Module == "").
+	for _, fn := range p.Program.Functions {
+		if fn.Name == name && fn.Module == "" {
+			return fn
+		}
+	}
+	// Внутренние вызовы своего модуля (io.print → sendln).
+	if p.ImportManager != nil && p.currentFunc != nil {
+		if fn := p.ImportManager.FindFunctionInScope(p.currentFunc, name); fn != nil {
+			return fn
+		}
+	}
+	// Голое имя среди #импортов. Одно и то же имя может прийти из нескольких
+	// #-импортов (либа транзитивно тянет модуль, импортированный и напрямую).
+	// Это НЕ неоднозначность, если это одна и та же функция (совпадает
+	// хеш-имя). Разные функции с одним именем в глобальной области — ошибка.
+	var found *front.Function
+	for _, imp := range p.Program.Imports {
+		if !imp.All {
+			continue
+		}
+		fn := p.findInImport(imp, name)
+		if fn == nil {
+			continue
+		}
+		if found != nil && p.cNameOf(found) != p.cNameOf(fn) {
+			return nil
+		}
+		found = fn
+	}
+	if found != nil {
+		return found
+	}
+	return nil
+}
+
+func (p *Pipeline) findInImport(imp *front.Import, name string) *front.Function {
+	for _, fn := range p.Program.AllFunctions {
+		if fn.Name != name {
+			continue
+		}
+		if p.ImportManager == nil || p.ImportManager.ModuleProvidesFunc(imp.Path, fn) {
+			return fn
+		}
+	}
+	return nil
 }

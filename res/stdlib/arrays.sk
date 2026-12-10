@@ -23,14 +23,17 @@ sk_any __sk__arrays_get_any(sk_array* a, int idx) {
     if (!a || idx < 0 || idx >= a->length) return any_null();
     void* p = sk_array_get(a, idx);
     if (!p) return any_null();
+    sk_any r; r.prec = -1; r.__is_null = 0;
     switch (a->elem_type) {
-        case 0: { sk_int* v = (sk_int*)p; return v->__is_null ? any_null() : any_int(*v); }
-        case 1: { sk_string* v = (sk_string*)p; return v->__is_null ? any_null() : any_string(*v); }
-        case 2: { sk_float* v = (sk_float*)p; return v->__is_null ? any_null() : any_float(*v); }
-        case 3: { sk_double* v = (sk_double*)p; return v->__is_null ? any_null() : any_double(*v); }
-        case 4: { sk_bool* v = (sk_bool*)p; return v->__is_null ? any_null() : any_bool(*v); }
+        case 0: { sk_int* v = (sk_int*)p; if (v->__is_null) return any_null(); r.type = 0; r.data.i = v->value; return r; }
+        case 1: { sk_string* v = (sk_string*)p; if (v->__is_null) return any_null(); r.type = 1; r.data.s = v->value; return r; }
+        case 2: { sk_float* v = (sk_float*)p; if (v->__is_null) return any_null(); r.type = 2; r.prec = v->prec; r.data.f = v->value; return r; }
+        case 3: { sk_double* v = (sk_double*)p; if (v->__is_null) return any_null(); r.type = 3; r.prec = v->prec; r.data.d = v->value; return r; }
+        case 4: { sk_bool* v = (sk_bool*)p; if (v->__is_null) return any_null(); r.type = 4; r.data.b = v->value; return r; }
         case 5: { sk_any* v = (sk_any*)p; return *v; }
-        case 6: { sk_arr* v = (sk_arr*)p; return v->__is_null ? any_null() : any_arr(*v); }
+        case 6: { sk_arr* v = (sk_arr*)p; if (v->__is_null) return any_null(); r.type = 5; r.data.p = v->value; return r; }
+        case 7: { sk_char* v = (sk_char*)p; r.type = 7; r.data.i = (int)(*v); return r; }
+        case 8: { sk_dict_ref* v = (sk_dict_ref*)p; if (v->__is_null) return any_null(); r.type = 8; r.data.p = v->value; return r; }
     }
     return any_null();
 }
@@ -55,20 +58,11 @@ int len(arr source) {
 int find(arr source, any pattern) {
   includeC ~~~
     if (source.__is_null || !source.value) return sk_int_new(-1);
-    if (pattern.type == 6) return sk_int_new(-1);
-
     int n = source.value->length;
     for (int i = 0; i < n; i++) {
         sk_any cur = __sk__arrays_get_any(source.value, i);
-        if (cur.type != pattern.type) continue;
-        switch (pattern.type) {
-            case 0: if (cur.data.i == pattern.data.i) return sk_int_new(i); break;
-            case 1: if (cur.data.s && pattern.data.s && strcmp(cur.data.s, pattern.data.s) == 0) return sk_int_new(i); break;
-            case 2: if (cur.data.f == pattern.data.f) return sk_int_new(i); break;
-            case 3: if (cur.data.d == pattern.data.d) return sk_int_new(i); break;
-            case 4: if (cur.data.b == pattern.data.b) return sk_int_new(i); break;
-            case 5: break;
-        }
+        sk_bool eq = sk_any_eq(cur, pattern);
+        if (!eq.__is_null && eq.value) return sk_int_new(i);
     }
     return sk_int_new(-1);
   ~~~
@@ -231,11 +225,13 @@ arr remove(arr source, int id) {
     void* slot = (char*)out->data + idx * out->elem_size;
     switch (out->elem_type) {
         case 0: { sk_int nullv = SK_NULL_int; memcpy(slot, &nullv, sizeof(sk_int)); break; }
-        case 1: { sk_string nullv = SK_NULL_string; memcpy(slot, &nullv, sizeof(sk_string)); break; }
+        case 1: { sk_string* v = (sk_string*)slot; if (v->value) free(v->value); sk_string nullv = SK_NULL_string; memcpy(slot, &nullv, sizeof(sk_string)); break; }
         case 2: { sk_float nullv = SK_NULL_float; memcpy(slot, &nullv, sizeof(sk_float)); break; }
         case 3: { sk_double nullv = SK_NULL_double; memcpy(slot, &nullv, sizeof(sk_double)); break; }
         case 4: { sk_bool nullv = SK_NULL_bool; memcpy(slot, &nullv, sizeof(sk_bool)); break; }
-        case 6: { sk_arr nullv = SK_NULL_arr; memcpy(slot, &nullv, sizeof(sk_arr)); break; }
+        case 6: { sk_arr* v = (sk_arr*)slot; if (v->value) sk_array_deep_free(v->value); sk_arr nullv = SK_NULL_arr; memcpy(slot, &nullv, sizeof(sk_arr)); break; }
+        case 7: { sk_char nullv = SK_NULL_char; memcpy(slot, &nullv, sizeof(sk_char)); break; }
+        case 8: { sk_dict_ref* v = (sk_dict_ref*)slot; if (v->value) sk_dict_deep_free(v->value); sk_dict_ref nullv = SK_NULL_dict; memcpy(slot, &nullv, sizeof(sk_dict_ref)); break; }
     }
     return sk_arr_new(out);
   ~~~
@@ -315,8 +311,8 @@ arr[arr] slice(arr source, int id) {
     sk_array* out = sk_array_new(sizeof(sk_arr), 6);
     sk_arr l = sk_arr_new(left);
     sk_arr r = sk_arr_new(right);
-    sk_array_push_arr(out, l);
-    sk_array_push_arr(out, r);
+    sk_array_push(out, &l);
+    sk_array_push(out, &r);
     return sk_arr_new(out);
   ~~~
   return []

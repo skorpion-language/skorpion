@@ -45,6 +45,29 @@ void __sk__fs_throw_permission(const char* path, const char* file, int line, int
     err->msg = sk_string_new(buf);
     sk_throw(err, file, line, col);
 }
+
+static sk_array* __sk__fs_read_bytes(const char* path, const char* file, int line, int col) {
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        if (errno == ENOENT) __sk__fs_throw_not_found(path, file, line, col);
+        if (errno == EACCES) __sk__fs_throw_permission(path, file, line, col);
+        FileOperationError* err = malloc(sizeof(FileOperationError));
+        err->__type = "Error.FileSystemError.FileOperationError";
+        err->msg = sk_string_new("Failed to open file for reading.");
+        sk_throw(err, file, line, col);
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    sk_array* a = sk_array_new(sizeof(sk_char), 7);
+    if (size > 0) {
+        a->data = malloc((size_t)size);
+        a->capacity = (int)size;
+        a->length = (int)fread(a->data, 1, (size_t)size, f);
+    }
+    fclose(f);
+    return a;
+}
 ~~~
 
 /* === Read === */
@@ -57,57 +80,28 @@ arr[char] read(string path) {
         err->msg = sk_string_new("Path cannot be null.");
         sk_throw(err, "<builtin:std/files>", 44, 5);
     }
-
-    FILE* f = fopen(path.value, "rb");
-    if (!f) {
-        if (errno == ENOENT) __sk__fs_throw_not_found(path.value, "<builtin:std/files>", 49, 5);
-        if (errno == EACCES) __sk__fs_throw_permission(path.value, "<builtin:std/files>", 50, 5);
-        
-        FileOperationError* err = malloc(sizeof(FileOperationError));
-        err->__type = "Error.FileSystemError.FileOperationError";
-        err->msg = sk_string_new("Failed to open file for reading.");
-        sk_throw(err, "<builtin:std/files>", 54, 5);
-    }
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    sk_array* arr = sk_array_new(sizeof(sk_char), 7);
-    if (size > 0) {
-        char* buf = malloc(size);
-        size_t read_bytes = fread(buf, 1, size, f);
-        fclose(f);
-
-        arr->capacity = (int)read_bytes;
-        arr->length = (int)read_bytes;
-        arr->data = malloc(read_bytes * sizeof(sk_char));
-        memcpy(arr->data, buf, read_bytes);
-        free(buf);
-    } else {
-        fclose(f);
-    }
-
-    return sk_arr_new(arr);
+    return sk_arr_new(__sk__fs_read_bytes(path.value, "<builtin:std/files>", 49, 5));
   ~~~
   return []
 }
 
 string readText(string path) {
   includeC ~~~
-    sk_arr bytes = __sk__read(path);
-    if (bytes.__is_null || bytes.value == NULL) {
+    if (path.__is_null || path.value == NULL) {
+        InvalidPathError* err = malloc(sizeof(InvalidPathError));
+        err->__type = "Error.FileSystemError.InvalidPathError";
+        err->msg = sk_string_new("Path cannot be null.");
+        sk_throw(err, "<builtin:std/files>", 60, 5);
+    }
+    sk_array* bytes = __sk__fs_read_bytes(path.value, "<builtin:std/files>", 60, 5);
+    if (bytes->length == 0) {
+        sk_array_deep_free(bytes);
         return sk_string_new("");
     }
-    int len = bytes.value->length;
-    if (len == 0) {
-        sk_array_deep_free(bytes.value);
-        return sk_string_new("");
-    }
-    char* buf = malloc(len + 1);
-    memcpy(buf, bytes.value->data, len);
-    buf[len] = '\0';
-    sk_array_deep_free(bytes.value);
+    char* buf = malloc((size_t)bytes->length + 1);
+    memcpy(buf, bytes->data, bytes->length);
+    buf[bytes->length] = '\0';
+    sk_array_deep_free(bytes);
     return sk_string_new_take(buf);
   ~~~
   return ""

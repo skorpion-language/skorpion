@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"skrp/res/front"
 	"skrp/res/utils"
+	"sort"
 	"strings"
 )
 
@@ -48,6 +49,7 @@ func (cg *CodeGenerator) Generate() string {
 	if cg.IR.Config != nil {
 		cg.writeLine(GenerateConfigC(cg.IR.Config))
 	}
+	cg.writeFunctionTable()
 	cg.writePrototypes()
 	cg.writeGlobals()
 	if cg.InitRuntime.Len() > 0 {
@@ -913,6 +915,9 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("        case 2: return sk_bool_new(a.data.f == b.data.f);")
 	cg.writeLine("        case 3: return sk_bool_new(a.data.d == b.data.d);")
 	cg.writeLine("        case 4: return sk_bool_new(a.data.b == b.data.b);")
+	cg.writeLine("        case 5: return sk_arr_eq(sk_arr_new((sk_array*)a.data.p), sk_arr_new((sk_array*)b.data.p));")
+	cg.writeLine("        case 7: return sk_bool_new(a.data.i == b.data.i);")
+	cg.writeLine("        case 8: return sk_dict_eq(sk_dict_ref_new((sk_dict*)a.data.p), sk_dict_ref_new((sk_dict*)b.data.p));")
 	cg.writeLine("    }")
 	cg.writeLine("    return SK_NULL_bool;")
 	cg.writeLine("}")
@@ -1248,9 +1253,9 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 	cg.writeLine("")
 
 	for _, fn := range asyncFns {
-		ctxName := "__sk__async_ctx_" + fn.Name
-		runName := "__sk__async_run_" + fn.Name
-		startName := "__sk__async_start_" + fn.Name
+		ctxName := "__sk__async_ctx_" + fn.CName
+		runName := "__sk__async_run_" + fn.CName
+		startName := "__sk__async_start_" + fn.CName
 
 		outType := cg.typeToC(fn.ReturnType)
 		if fn.ReturnType == "void" {
@@ -2798,4 +2803,25 @@ func (cg *CodeGenerator) notreadySuffix(t string) string {
 		return "int"
 	}
 	return "int"
+}
+
+func (cg *CodeGenerator) writeFunctionTable() {
+	if len(cg.IR.FunctionTable) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(cg.IR.FunctionTable))
+	for k := range cg.IR.FunctionTable {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	cg.writeLine("// ==== Function name table (debug) ====")
+	for _, k := range keys {
+		info := cg.IR.FunctionTable[k]
+		mod := info.Module
+		if mod == "" {
+			mod = "<user>"
+		}
+		cg.writeLine(fmt.Sprintf("// %s = %s.%s  (%s:%d)", info.CName, mod, info.Name, info.File, info.Line))
+	}
+	cg.writeLine("")
 }

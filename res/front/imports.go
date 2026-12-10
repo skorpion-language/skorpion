@@ -24,7 +24,8 @@ type ImportManager struct {
 	mu            sync.Mutex
 	baseDir       string
 
-	globalAliases map[string]string
+	globalAliases   map[string]string
+	mainImportPaths map[string]bool
 
 	libsDir      string
 	dependencies []string
@@ -32,11 +33,12 @@ type ImportManager struct {
 
 func NewImportManager(baseDir string) *ImportManager {
 	return &ImportManager{
-		resolver:      NewModuleResolver(baseDir),
-		loaded:        make(map[string]*LoadedModule),
-		importedFuncs: []*Function{},
-		baseDir:       baseDir,
-		globalAliases: make(map[string]string),
+		resolver:        NewModuleResolver(baseDir),
+		loaded:          make(map[string]*LoadedModule),
+		importedFuncs:   []*Function{},
+		baseDir:         baseDir,
+		mainImportPaths: make(map[string]bool),
+		globalAliases:   make(map[string]string),
 	}
 }
 
@@ -84,6 +86,11 @@ func (im *ImportManager) LoadMain(path string) (*Program, error) {
 
 	if mainProg == nil {
 		return nil, fmt.Errorf("failed to parse main file: %s", path)
+	}
+
+	im.mainImportPaths = make(map[string]bool)
+	for _, imp := range mainProg.Imports {
+		im.mainImportPaths[imp.Path] = true
 	}
 
 	visited := make(map[string]bool)
@@ -137,12 +144,32 @@ func (im *ImportManager) LoadMain(path string) (*Program, error) {
 	return mainProg, nil
 }
 
+// GetLoadedModule — программа загруженного модуля по пути импорта (или nil).
+func (im *ImportManager) GetLoadedModule(path string) *Program {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if mod, ok := im.loaded[path]; ok && mod != nil {
+		return mod.Program
+	}
+	return nil
+}
+
 // GetGlobalAlias — возвращает уникальное имя глобала модуля (например, "math.PI" → "math_PI").
 func (im *ImportManager) GetGlobalAlias(fullName string) (string, bool) {
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	name, ok := im.globalAliases[fullName]
 	return name, ok
+}
+
+// GetModulePath — разрешённый путь исходника загруженного модуля ("" если не загружен).
+func (im *ImportManager) GetModulePath(importPath string) string {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if mod, ok := im.loaded[importPath]; ok && mod != nil {
+		return mod.Path
+	}
+	return ""
 }
 
 // GetGlobalVar — ищет глобал модуля по alias и имени.
@@ -211,6 +238,11 @@ func (im *ImportManager) loadModuleInternal(path string, visited map[string]bool
 
 	if prog == nil {
 		return nil, fmt.Errorf("failed to parse module: %s", path)
+	}
+
+	ownModule := GetModuleName(path)
+	for _, fn := range prog.Functions {
+		fn.Module = ownModule
 	}
 
 	visited[path] = true
@@ -366,9 +398,31 @@ func (im *ImportManager) loadLibraryInternal(path string, visited map[string]boo
 		return nil, err
 	}
 
+	// Потребитель обязан импортировать все модули, которые использует библиотека.
+	// Сверяем по пути импорта: алиасы (&) и # не меняют путь.
+	if im.mainImportPaths != nil {
+		for _, imp := range lib.Program.Imports {
+			if !im.mainImportPaths[imp.Path] {
+				return nil, fmt.Errorf(
+					"library %s uses module '%s', but it is not imported; add 'use %s' to your file",
+					path, imp.Path, imp.Path)
+			}
+		}
+	}
+
 	im.loaded[path] = &LoadedModule{
 		Path:    file,
 		Program: lib.Program,
+	}
+
+	// Помечаем только СОБСТВЕННЫЕ функции библиотеки. У транзитивно включённых
+	// модулей (например, std/io внутри либы) Module уже проставлен при их
+	// загрузке — его нельзя перезаписывать, иначе либа начнёт «владеть» чужими
+	// функциями (sendln, input и т.п.) и создаст коллизию с прямым импортом.
+	for _, fn := range lib.Program.Functions {
+		if fn.Module == "" {
+			fn.Module = lib.Name
+		}
 	}
 
 	visited[path] = true
@@ -384,6 +438,64 @@ func (im *ImportManager) loadLibraryInternal(path string, visited map[string]boo
 	delete(visited, path)
 
 	return lib.Program, nil
+}
+
+// ModuleProvidesFunc — предоставляет ли модуль по пути импорта функцию fn.
+// Сравнение по (Module, Name), а не по указателю: оптимизатор может
+// пересоздавать объекты функций.
+func (im *ImportManager) ModuleProvidesFunc(importPath string, fn *Function) bool {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	mod, ok := im.loaded[importPath]
+	if !ok || mod == nil || mod.Program == nil {
+		return false
+	}
+	for _, f := range mod.Program.Functions {
+		if f == fn {
+			return true
+		}
+		if f.Name == fn.Name &&
+			(fn.Module == "" || f.Module == "" || f.Module == fn.Module) {
+			return true
+		}
+	}
+	return false
+}
+
+// FindFunctionInScope — ищет функцию по имени внутри модулей, которые
+// предоставляют owner. Нужно для внутренних вызовов (io.print → sendln).
+func (im *ImportManager) FindFunctionInScope(owner *Function, name string) *Function {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if owner == nil {
+		return nil
+	}
+	for _, mod := range im.loaded {
+		if mod == nil || mod.Program == nil {
+			continue
+		}
+		provides := false
+		for _, f := range mod.Program.Functions {
+			if f == owner ||
+				(f.Name == owner.Name &&
+					(owner.Module == "" || f.Module == "" || f.Module == owner.Module)) {
+				provides = true
+				break
+			}
+		}
+		if !provides {
+			continue
+		}
+		for _, f := range mod.Program.Functions {
+			if f.Name == name {
+				return f
+			}
+		}
+	}
+	return nil
 }
 
 func (im *ImportManager) checkDependencies(lib *Library, libPath string) error {

@@ -1288,7 +1288,7 @@ func buildLib(projectPath string) {
 	}
 
 	libProg := &front.Program{
-		Imports:        []*front.Import{},
+		Imports:        collectUsedImports(mainProg, im),
 		Functions:      libFunctions,
 		ErrorDecls:     optProg.ErrorDecls,
 		GlobalVars:     optProg.GlobalVars,
@@ -2497,4 +2497,196 @@ func handlePut(projectPath string, args []string) bool {
 		fmt.Println(cli.Colors.Warning("Dependency not installed automatically: " + dep))
 	}
 	return true
+}
+
+// collectUsedImports — подмножество импортов программы, которые реально
+// используются её функциями/глобалами.
+func collectUsedImports(prog *front.Program, im *front.ImportManager) []*front.Import {
+	usedPaths := collectUsedImportPaths(prog, im)
+	result := []*front.Import{}
+	for _, imp := range prog.Imports {
+		if usedPaths[imp.Path] {
+			result = append(result, imp)
+		}
+	}
+	return result
+}
+
+// collectUsedImportPaths — обход AST: собирает пути импортов, на которые
+// ссылаются функции и глобалы программы.
+//   - "alias.fn(...)" / "alias.field"  → по алиасу/имени модуля;
+//   - голые вызовы/идентификаторы из #-импортов → по имени функции/глобала.
+func collectUsedImportPaths(prog *front.Program, im *front.ImportManager) map[string]bool {
+	used := make(map[string]bool)
+
+	// квалификатор (алиас или имя модуля) -> путь импорта
+	qualToPath := make(map[string]string)
+	for _, imp := range prog.Imports {
+		qual := imp.Alias
+		if qual == "" {
+			qual = front.GetModuleName(imp.Path)
+		}
+		qualToPath[qual] = imp.Path
+	}
+
+	// голые имена (из #-импортов): имя функции/глобала -> путь импорта
+	nameToPath := make(map[string]string)
+	if im != nil {
+		for _, imp := range prog.Imports {
+			if !imp.All {
+				continue
+			}
+			mod := im.GetLoadedModule(imp.Path)
+			if mod == nil {
+				continue
+			}
+			for _, fn := range mod.Functions {
+				if fn.IsExport {
+					nameToPath[fn.Name] = imp.Path
+				}
+			}
+			for _, gv := range mod.GlobalVars {
+				if gv.IsExport {
+					nameToPath[gv.Name] = imp.Path
+				}
+			}
+		}
+	}
+
+	var walk func(n front.Node)
+	walk = func(n front.Node) {
+		if n == nil {
+			return
+		}
+		switch x := n.(type) {
+		case *front.CallExpr:
+			qual := x.Receiver
+			if qual == "" && strings.Contains(x.Name, ".") {
+				qual = x.Name[:strings.Index(x.Name, ".")]
+			}
+			if qual != "" {
+				if p, ok := qualToPath[qual]; ok {
+					used[p] = true
+				}
+			} else if p, ok := nameToPath[x.Name]; ok {
+				used[p] = true
+			}
+			for _, a := range x.Args {
+				walk(a)
+			}
+			walk(x.ReceiverNode)
+		case *front.FieldAccess:
+			if p, ok := qualToPath[x.Object]; ok {
+				used[p] = true
+			}
+		case *front.Ident:
+			if p, ok := nameToPath[x.Name]; ok {
+				used[p] = true
+			}
+		case *front.Block:
+			for _, s := range x.Statements {
+				walk(s)
+			}
+		case *front.IfStmt:
+			walk(x.Condition)
+			walk(x.Then)
+			for _, e := range x.Elsifs {
+				walk(e)
+			}
+			walk(x.Else)
+		case *front.Elsif:
+			walk(x.Condition)
+			walk(x.Then)
+		case *front.WhileStmt:
+			walk(x.Condition)
+			walk(x.Body)
+		case *front.DoWhileStmt:
+			walk(x.Body)
+			walk(x.Condition)
+		case *front.ForInStmt:
+			walk(x.Iterable)
+			walk(x.Body)
+		case *front.CaseStmt:
+			walk(x.Value)
+			for _, b := range x.Branches {
+				walk(b)
+			}
+			walk(x.Default)
+		case *front.CaseBranch:
+			for _, p := range x.Patterns {
+				walk(p)
+			}
+			walk(x.Body)
+		case *front.ReturnStmt:
+			walk(x.Expr)
+		case *front.VarDecl:
+			walk(x.Expr)
+		case *front.Assign:
+			walk(x.Index)
+			walk(x.Expr)
+		case *front.BinaryExpr:
+			walk(x.Left)
+			walk(x.Right)
+		case *front.UnaryExpr:
+			walk(x.Expr)
+		case *front.TernaryExpr:
+			walk(x.Condition)
+			walk(x.Then)
+			walk(x.Else)
+		case *front.AwaitExpr:
+			walk(x.Expr)
+		case *front.ArrayLiteral:
+			for _, e := range x.Elements {
+				walk(e)
+			}
+		case *front.DictLiteral:
+			for _, e := range x.Elements {
+				walk(e.Value)
+			}
+		case *front.DictIndex:
+			walk(x.Key)
+		case *front.ArrayIndex:
+			walk(x.Index)
+		case *front.ArrayAdd:
+			walk(x.Elem)
+		case *front.CallRangeExpr:
+			if x.Range != nil {
+				walk(x.Range.Start)
+				walk(x.Range.End)
+			}
+			for _, e := range x.Extra {
+				walk(e)
+			}
+		case *front.RangeExpr:
+			walk(x.Start)
+			walk(x.End)
+		case *front.ThrowStmt:
+			walk(x.Expr)
+		case *front.TryStmt:
+			walk(x.Body)
+			for _, c := range x.Catches {
+				walk(c.Body)
+			}
+		case *front.ErrorInstance:
+			for _, v := range x.Fields {
+				walk(v)
+			}
+		case *front.FormatExpr:
+			walk(x.Expr)
+		case *front.TypeOf:
+			walk(x.Expr)
+		case *front.DeferStmt:
+			walk(x.CallExpr)
+		case *front.IknowIdoBlock:
+			walk(x.Body)
+		}
+	}
+
+	for _, fn := range prog.Functions {
+		walk(fn.Body)
+	}
+	for _, gv := range prog.GlobalVars {
+		walk(gv.Expr)
+	}
+	return used
 }

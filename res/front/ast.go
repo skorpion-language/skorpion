@@ -116,6 +116,7 @@ type Function struct {
 	IsExport      bool
 	IsAsync       bool
 	File          string
+	Module        string
 	Deprecated    bool
 	DeprecatedTip string
 }

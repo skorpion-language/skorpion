@@ -267,17 +267,20 @@ func (gc *GCAnalyzer) hasLaterRead(fn *IRFunction, after int, v string) bool {
 	return false
 }
 
-// findLoopGoto — индекс обратного Goto цикла, содержащего blockID (или -1).
+// findLoopGoto — индекс обратного goto цикла, в котором лежит блок blockID (или -1).
+// ВАЖНО: сканируем от НАЧАЛА блока. Обратный goto обычно является его ПОСЛЕДНЕЙ
+// инструкцией (индекс End), и старт с End+1 его пропускает.
 func (gc *GCAnalyzer) findLoopGoto(fn *IRFunction, cfg *CFG, blockID int) int {
 	if blockID < 0 || blockID >= len(cfg.Blocks) {
 		return -1
 	}
-	for i := cfg.Blocks[blockID].End + 1; i < len(fn.Instructions); i++ {
-		if fn.Instructions[i].Op == OpGoto {
-			target := gc.findLabel(fn, fn.Instructions[i].Arg1)
-			if target >= 0 && target < cfg.Blocks[blockID].Start {
-				return i
-			}
+	for i := cfg.Blocks[blockID].Start; i < len(fn.Instructions); i++ {
+		if fn.Instructions[i].Op != OpGoto {
+			continue
+		}
+		target := gc.findLabel(fn, fn.Instructions[i].Arg1)
+		if target >= 0 && target < cfg.Blocks[blockID].Start {
+			return i
 		}
 	}
 	return -1
@@ -681,11 +684,17 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 		if lt.InLoop {
 			g := gc.findLoopGoto(fn, cfg, lt.LastBlock)
 			if g >= 0 {
-				// Каждая итерация: перед обратным goto.
-				insertions = append(insertions, gcInsertion{afterInst: g - 1, varName: v})
-				// Последняя итерация выходит мимо goto — освобождаем на выходе.
-				if g+1 < len(fn.Instructions) && fn.Instructions[g+1].Op == OpLabel {
-					insertions = append(insertions, gcInsertion{afterInst: g + 1, varName: v})
+				exitAt := -1
+				for j := g + 1; j < len(fn.Instructions); j++ {
+					if fn.Instructions[j].Op == OpLabel {
+						exitAt = j
+						break
+					}
+				}
+				if exitAt >= 0 {
+					insertions = append(insertions, gcInsertion{afterInst: exitAt, varName: v})
+				} else {
+					insertions = append(insertions, gcInsertion{afterInst: lifetimesFallback(cfg, lt.LastBlock, fn), varName: v})
 				}
 			} else {
 				insertions = append(insertions, gcInsertion{afterInst: lifetimesFallback(cfg, lt.LastBlock, fn), varName: v})
@@ -699,28 +708,23 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 		insertions = append(insertions, gcInsertion{afterInst: lt.LastInst, varName: v})
 	}
 
-	// 2) Перезапись владеющей переменной: освобождаем СТАРОЕ значение
-	//    прямо перед присваиванием нового владеющего значения.
+	// 2) ЛЮБОЕ переопределение владеющей переменной: освобождаем СТАРОЕ
+	//    значение прямо перед ним (не только OpAssign/OpConstNull, но и
+	//    OpWrapAny, OpArrayGet, OpCall и т.д.). Локалы инициализированы
+	//    нулями, поэтому перед первым определением это безопасный no-op.
 	for i, ins := range fn.Instructions {
-		if i == 0 {
+		v := ins.Result
+		if v == "" || i == 0 || !owners[v] {
 			continue
 		}
-		dest := ins.Result
-		if dest == "" || !owners[dest] {
+		if !gc.isHeapType(gc.findVarSkType(fn, v)) {
 			continue
 		}
-		if !gc.isHeapType(gc.findVarSkType(fn, dest)) {
+		// инструкция не должна читать сама себя
+		if gc.containsToken(ins.Arg1, v) || gc.containsToken(ins.Arg2, v) || gc.containsToken(ins.Arg3, v) {
 			continue
 		}
-		switch ins.Op {
-		case OpAssign:
-			if ins.Arg1 == "" || ins.Arg1 == dest || !allocated[ins.Arg1] {
-				continue
-			}
-			insertions = append(insertions, gcInsertion{afterInst: i - 1, varName: dest, force: true})
-		case OpConstNull:
-			insertions = append(insertions, gcInsertion{afterInst: i - 1, varName: dest, force: true})
-		}
+		insertions = append(insertions, gcInsertion{afterInst: i - 1, varName: v, force: true})
 	}
 
 	sort.Slice(insertions, func(i, j int) bool {
@@ -728,18 +732,6 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 	})
 
 	gc.applyInsertions(fn, insertions, cyclicVars)
-}
-
-func (gc *GCAnalyzer) findLoopExit(fn *IRFunction, cfg *CFG, blockID int) int {
-	for i := cfg.Blocks[blockID].End + 1; i < len(fn.Instructions); i++ {
-		if fn.Instructions[i].Op == OpGoto {
-			target := gc.findLabel(fn, fn.Instructions[i].Arg1)
-			if target < cfg.Blocks[blockID].Start {
-				return i - 1
-			}
-		}
-	}
-	return lifetimesFallback(cfg, blockID, fn)
 }
 
 func lifetimesFallback(cfg *CFG, blockID int, fn *IRFunction) int {

@@ -28,6 +28,7 @@ func NewIRProgram(cfg *front.Config) *IRProgram {
 		Config:             cfg,
 		CFunctionOwnership: make(map[string]bool),
 		VarTable:           make(map[string]*IRVarInfo),
+		FunctionTable:      make(map[string]*IRFunctionInfo),
 	}
 }
 
@@ -232,6 +233,15 @@ type IRFunction struct {
 	ConsumedParams map[int]bool
 }
 
+// IRFunctionInfo — расшифровка хешированного C-имени (для дебага).
+type IRFunctionInfo struct {
+	CName  string
+	Name   string
+	Module string
+	File   string
+	Line   int
+}
+
 // IRLocal — локальная переменная: тип + имя.
 type IRLocal struct {
 	Type string
@@ -303,6 +313,7 @@ type IRProgram struct {
 	GlobalIncludeC     string
 	CFunctionOwnership map[string]bool
 	VarTable           map[string]*IRVarInfo // key: хеш
+	FunctionTable      map[string]*IRFunctionInfo
 	NextVarID          int
 }
 
