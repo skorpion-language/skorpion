@@ -96,13 +96,18 @@ arr[char] read(string path) {
 string readText(string path) {
   includeC ~~~
     sk_arr bytes = __sk__read(path);
-    if (bytes.__is_null || bytes.value == NULL || bytes.value->length == 0) {
+    if (bytes.__is_null || bytes.value == NULL) {
         return sk_string_new("");
     }
     int len = bytes.value->length;
+    if (len == 0) {
+        sk_array_deep_free(bytes.value);
+        return sk_string_new("");
+    }
     char* buf = malloc(len + 1);
     memcpy(buf, bytes.value->data, len);
     buf[len] = '\0';
+    sk_array_deep_free(bytes.value);
     return sk_string_new_take(buf);
   ~~~
   return ""

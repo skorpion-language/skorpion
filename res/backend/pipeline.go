@@ -2765,6 +2765,19 @@ func (p *Pipeline) wrapToAny(t string, val IRValue, irFn *IRFunction) IRValue {
 	if t == "any" || utils.IsUnionType(t) {
 		return val
 	}
+	if t == "dict" {
+		copyVar := p.newTemp()
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: "dict", Name: copyVar})
+		irFn.Instructions = append(irFn.Instructions, IRInstruction{
+			Op: OpCopy, Result: copyVar, Arg1: val.Var, ReturnType: "dict",
+		})
+		tmp := p.newTemp()
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: "any", Name: tmp})
+		irFn.Instructions = append(irFn.Instructions, IRInstruction{
+			Op: OpWrapAny, Result: tmp, Arg1: copyVar, ReturnType: "any", Metadata: "dict_take",
+		})
+		return IRValue{Type: "any", Var: tmp}
+	}
 	tmp := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: "any", Name: tmp})
 	meta := t

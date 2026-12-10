@@ -39,12 +39,10 @@ func (gc *GCAnalyzer) analyzeFunction(fn *IRFunction) {
 		return
 	}
 
-	// Исключаем DeferCopies — их освобождает codegen после __sk__run_defers
 	deferCopySet := make(map[string]bool)
 	for _, c := range fn.DeferCopies {
 		deferCopySet[c] = true
 	}
-
 	filtered := []string{}
 	for _, v := range variables {
 		if !deferCopySet[v] {
@@ -52,12 +50,11 @@ func (gc *GCAnalyzer) analyzeFunction(fn *IRFunction) {
 		}
 	}
 	variables = filtered
-
 	if len(variables) == 0 {
 		return
 	}
 
-	owners := gc.findOwners(fn, variables)
+	owners, allocated := gc.findOwners(fn, variables)
 
 	refVars := []string{}
 	for _, v := range variables {
@@ -72,7 +69,7 @@ func (gc *GCAnalyzer) analyzeFunction(fn *IRFunction) {
 	cfg := gc.buildCFG(fn)
 	lifetimes := gc.analyzeLifetimes(fn, cfg, refVars)
 	cycles := gc.detectCycles(fn, refVars)
-	gc.insertFrees(fn, cfg, lifetimes, cycles, refVars)
+	gc.insertFrees(fn, cfg, lifetimes, cycles, refVars, owners, allocated)
 }
 
 // ============================================================================
@@ -114,8 +111,16 @@ func (gc *GCAnalyzer) isHeapType(t string) bool {
 // 2. Определение владельцев памяти
 // ============================================================================
 
-func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]bool {
+func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) (map[string]bool, map[string]bool) {
 	allocated := make(map[string]bool)
+
+	// Async: out-переменная владеет результатом, если тип heap.
+	for _, ins := range fn.Instructions {
+		if ins.Op == OpAwaitStart && ins.Arg1 != "" && gc.isHeapType(ins.Metadata) {
+			allocated[ins.Arg1] = true
+		}
+	}
+
 	for _, ins := range fn.Instructions {
 		if ins.Result == "" {
 			continue
@@ -126,9 +131,6 @@ func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]
 			OpCopy:
 			allocated[ins.Result] = true
 		case OpCall:
-			// Если вызывается наша внутренняя функция, которая сама освобождает ресурсы (например, sk_char_add_char),
-			// то результат может быть owned, но источник - нет.
-			// Пока оставим стандартную логику, так как codegen теперь освобождает временные объекты внутри функций.
 			if gc.callReturnsOwned(ins.Arg1) {
 				allocated[ins.Result] = true
 			}
@@ -136,13 +138,26 @@ func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]
 			if ins.ReturnType == "string" {
 				allocated[ins.Result] = true
 			}
+		case OpUnwrapAny:
+			// any_to_string / any_to_arr / any_to_dict аллоцируют (dict — после правки C).
+			if ins.ReturnType == "string" || ins.ReturnType == "dict" ||
+				ins.ReturnType == "arr" || utils.IsArrayType(ins.ReturnType) {
+				allocated[ins.Result] = true
+			}
+		case OpArrayGet:
+			// sk_string_char_at выделяет новую строку на каждой итерации.
+			if ins.Metadata == "string_utf8" {
+				allocated[ins.Result] = true
+			}
 		case OpWrapAny:
-			if t := ins.Metadata; t == "string" || t == "string_take" ||
+			t := ins.Metadata
+			if t == "string" || t == "string_take" || t == "dict_take" ||
 				strings.Contains(t, "arr") || strings.Contains(t, "dict") {
 				allocated[ins.Result] = true
 			}
 		}
 	}
+
 	changed := true
 	for changed {
 		changed = false
@@ -159,17 +174,33 @@ func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]
 			}
 		}
 	}
+
+	// Алиасные присваивания (string b = a) превращаем в глубокую копию,
+	// если источник ещё читается позже — иначе двойное освобождение.
+	gc.rewriteAliasingAssigns(fn, allocated)
+
 	moved := make(map[string]bool)
 	for _, ins := range fn.Instructions {
-		if (ins.Op == OpAssign || ins.Op == OpCopy) &&
+		// ВАЖНО: OpCopy НЕ перемещает владение — копия независима.
+		if ins.Op == OpAssign &&
 			ins.Arg1 != "" && ins.Result != "" && ins.Result != ins.Arg1 {
 			moved[ins.Arg1] = true
 		}
 		if ins.Op == OpFieldSet && ins.Arg3 != "" {
 			moved[ins.Arg3] = true
 		}
-		if ins.Op == OpDictSet && ins.Arg3 != "" {
-			moved[ins.Arg3] = true
+		if ins.Op == OpDictSet {
+			if ins.Arg3 != "" {
+				moved[ins.Arg3] = true
+			}
+			// codegen сам освобождает ключ после sk_dict_set.
+			if ins.Arg2 != "" {
+				moved[ins.Arg2] = true
+			}
+		}
+		// codegen сам освобождает строковый элемент после push (push копирует).
+		if ins.Op == OpArrayPush && ins.Metadata == "string" && ins.Arg2 != "" {
+			moved[ins.Arg2] = true
 		}
 		if ins.Op == OpDefer && ins.Arg2 != "" {
 			for _, v := range strings.Split(ins.Arg2, ",") {
@@ -179,17 +210,77 @@ func (gc *GCAnalyzer) findOwners(fn *IRFunction, variables []string) map[string]
 				}
 			}
 		}
-		if ins.Op == OpWrapAny && ins.Metadata == "string_take" && ins.Arg1 != "" {
+		if ins.Op == OpWrapAny && ins.Arg1 != "" &&
+			(ins.Metadata == "string_take" || ins.Metadata == "dict_take") {
 			moved[ins.Arg1] = true
 		}
 	}
+
+	// Какие параметры callee забирает себе (для async-обёрток).
+	fn.ConsumedParams = make(map[int]bool)
+	for idx, p := range fn.Params {
+		if moved[p.Name] {
+			fn.ConsumedParams[idx] = true
+		}
+	}
+
 	owners := make(map[string]bool)
 	for _, v := range variables {
 		if allocated[v] && !moved[v] {
 			owners[v] = true
 		}
 	}
-	return owners
+	return owners, allocated
+}
+
+func (gc *GCAnalyzer) rewriteAliasingAssigns(fn *IRFunction, allocated map[string]bool) {
+	for i := range fn.Instructions {
+		ins := &fn.Instructions[i]
+		if ins.Op != OpAssign || ins.Arg1 == "" || ins.Result == "" || ins.Result == ins.Arg1 {
+			continue
+		}
+		if !allocated[ins.Arg1] {
+			continue
+		}
+		destType := gc.findVarSkType(fn, ins.Result)
+		if !gc.isHeapType(destType) {
+			continue
+		}
+		if gc.hasLaterRead(fn, i, ins.Arg1) {
+			ins.Op = OpCopy
+			ins.ReturnType = destType
+		}
+	}
+}
+
+func (gc *GCAnalyzer) hasLaterRead(fn *IRFunction, after int, v string) bool {
+	for j := after + 1; j < len(fn.Instructions); j++ {
+		ins := &fn.Instructions[j]
+		switch ins.Op {
+		case OpFreeString, OpFreeArray, OpFreeDict, OpFreeAny:
+			continue
+		}
+		if gc.containsToken(ins.Arg1, v) || gc.containsToken(ins.Arg2, v) || gc.containsToken(ins.Arg3, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// findLoopGoto — индекс обратного Goto цикла, содержащего blockID (или -1).
+func (gc *GCAnalyzer) findLoopGoto(fn *IRFunction, cfg *CFG, blockID int) int {
+	if blockID < 0 || blockID >= len(cfg.Blocks) {
+		return -1
+	}
+	for i := cfg.Blocks[blockID].End + 1; i < len(fn.Instructions); i++ {
+		if fn.Instructions[i].Op == OpGoto {
+			target := gc.findLabel(fn, fn.Instructions[i].Arg1)
+			if target >= 0 && target < cfg.Blocks[blockID].Start {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func (gc *GCAnalyzer) callReturnsOwned(cName string) bool {
@@ -356,6 +447,7 @@ type Lifetime struct {
 type gcInsertion struct {
 	afterInst int
 	varName   string
+	force     bool
 }
 
 func (gc *GCAnalyzer) analyzeLifetimes(fn *IRFunction, cfg *CFG, vars []string) map[string]*Lifetime {
@@ -570,14 +662,7 @@ func (gc *GCAnalyzer) detectCycles(fn *IRFunction, vars []string) []*Cycle {
 // 6. Вставка free
 // ============================================================================
 
-func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string]*Lifetime, cycles []*Cycle, vars []string) {
-	sortedVars := make([]string, 0, len(vars))
-	for _, v := range vars {
-		if lifetimes[v].LastInst >= 0 {
-			sortedVars = append(sortedVars, v)
-		}
-	}
-
+func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string]*Lifetime, cycles []*Cycle, vars []string, owners, allocated map[string]bool) {
 	cyclicVars := make(map[string]bool)
 	for _, c := range cycles {
 		for _, v := range c.Vars {
@@ -587,33 +672,55 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 
 	insertions := []gcInsertion{}
 
-	for _, v := range sortedVars {
+	// 1) Освобождение по концу времени жизни.
+	for _, v := range vars {
 		lt := lifetimes[v]
-
-		if lt.Returned {
+		if lt.LastInst < 0 || lt.Returned {
 			continue
 		}
-
 		if lt.InLoop {
-			insertions = append(insertions, gcInsertion{
-				afterInst: gc.findLoopExit(fn, cfg, lt.LastBlock),
-				varName:   v,
-			})
+			g := gc.findLoopGoto(fn, cfg, lt.LastBlock)
+			if g >= 0 {
+				// Каждая итерация: перед обратным goto.
+				insertions = append(insertions, gcInsertion{afterInst: g - 1, varName: v})
+				// Последняя итерация выходит мимо goto — освобождаем на выходе.
+				if g+1 < len(fn.Instructions) && fn.Instructions[g+1].Op == OpLabel {
+					insertions = append(insertions, gcInsertion{afterInst: g + 1, varName: v})
+				}
+			} else {
+				insertions = append(insertions, gcInsertion{afterInst: lifetimesFallback(cfg, lt.LastBlock, fn), varName: v})
+			}
 			continue
 		}
-
 		if lt.InBranch {
-			insertions = append(insertions, gcInsertion{
-				afterInst: gc.findJoinPoint(fn, cfg, lt.LastBlock),
-				varName:   v,
-			})
+			insertions = append(insertions, gcInsertion{afterInst: gc.findJoinPoint(fn, cfg, lt.LastBlock), varName: v})
 			continue
 		}
+		insertions = append(insertions, gcInsertion{afterInst: lt.LastInst, varName: v})
+	}
 
-		insertions = append(insertions, gcInsertion{
-			afterInst: lt.LastInst,
-			varName:   v,
-		})
+	// 2) Перезапись владеющей переменной: освобождаем СТАРОЕ значение
+	//    прямо перед присваиванием нового владеющего значения.
+	for i, ins := range fn.Instructions {
+		if i == 0 {
+			continue
+		}
+		dest := ins.Result
+		if dest == "" || !owners[dest] {
+			continue
+		}
+		if !gc.isHeapType(gc.findVarSkType(fn, dest)) {
+			continue
+		}
+		switch ins.Op {
+		case OpAssign:
+			if ins.Arg1 == "" || ins.Arg1 == dest || !allocated[ins.Arg1] {
+				continue
+			}
+			insertions = append(insertions, gcInsertion{afterInst: i - 1, varName: dest, force: true})
+		case OpConstNull:
+			insertions = append(insertions, gcInsertion{afterInst: i - 1, varName: dest, force: true})
+		}
 	}
 
 	sort.Slice(insertions, func(i, j int) bool {
@@ -655,51 +762,50 @@ func (gc *GCAnalyzer) findJoinPoint(fn *IRFunction, cfg *CFG, blockID int) int {
 }
 
 func (gc *GCAnalyzer) applyInsertions(fn *IRFunction, insertions []gcInsertion, cyclicVars map[string]bool) {
-	insertAfter := make(map[int][]string)
+	insertAfter := make(map[int][]gcInsertion)
+	seen := make(map[int]map[string]bool)
 	for _, ins := range insertions {
 		if ins.afterInst < 0 {
 			ins.afterInst = 0
 		}
-		insertAfter[ins.afterInst] = append(insertAfter[ins.afterInst], ins.varName)
+		if seen[ins.afterInst] == nil {
+			seen[ins.afterInst] = make(map[string]bool)
+		}
+		if seen[ins.afterInst][ins.varName] {
+			continue
+		}
+		seen[ins.afterInst][ins.varName] = true
+		insertAfter[ins.afterInst] = append(insertAfter[ins.afterInst], ins)
 	}
 
 	newInstructions := []IRInstruction{}
-
 	for i, ins := range fn.Instructions {
-		if vars, ok := insertAfter[i]; ok {
-			// Если текущая — OpRet, сначала free, потом return.
-			// Если что-то другое — сначала ins, потом free.
-			if ins.Op == OpRet {
-				for j := len(vars) - 1; j >= 0; j-- {
-					v := vars[j]
-					gc.emitFree(newInstructions, fn, i, v, cyclicVars)
-				}
-				newInstructions = append(newInstructions, ins)
-				continue
+		if list, ok := insertAfter[i]; ok && ins.Op == OpRet {
+			for j := len(list) - 1; j >= 0; j-- {
+				newInstructions = gc.emitFree(newInstructions, fn, i, list[j].varName, cyclicVars, list[j].force)
 			}
+			newInstructions = append(newInstructions, ins)
+			continue
 		}
 		newInstructions = append(newInstructions, ins)
-
-		if vars, ok := insertAfter[i]; ok {
-			for j := len(vars) - 1; j >= 0; j-- {
-				v := vars[j]
-				gc.emitFree(newInstructions, fn, i, v, cyclicVars)
+		if list, ok := insertAfter[i]; ok {
+			for j := len(list) - 1; j >= 0; j-- {
+				newInstructions = gc.emitFree(newInstructions, fn, i, list[j].varName, cyclicVars, list[j].force)
 			}
 		}
 	}
-
 	fn.Instructions = newInstructions
 }
 
-func (gc *GCAnalyzer) emitFree(out []IRInstruction, fn *IRFunction, i int, v string, cyclicVars map[string]bool) []IRInstruction {
-	if gc.hasFreeAfter(fn, i, v) {
+func (gc *GCAnalyzer) emitFree(out []IRInstruction, fn *IRFunction, i int, v string, cyclicVars map[string]bool, force bool) []IRInstruction {
+	if !force && gc.hasFreeAfter(fn, i, v) {
 		return out
 	}
 	skType := gc.findVarSkType(fn, v)
 	op := gc.freeOpFor(skType)
 	out = append(out, IRInstruction{Op: op, Arg1: v})
 	if cyclicVars[v] {
-		out = append(out, IRInstruction{Op: OpAssign, Result: v, Arg1: ""})
+		out = append(out, IRInstruction{Op: OpConstNull, Result: v, ReturnType: skType})
 	}
 	return out
 }
@@ -734,7 +840,7 @@ func (gc *GCAnalyzer) hasFreeAfter(fn *IRFunction, idx int, varName string) bool
 	for j := idx + 1; j < len(fn.Instructions); j++ {
 		if fn.Instructions[j].Arg1 == varName {
 			switch fn.Instructions[j].Op {
-			case OpFreeString, OpFreeArray, OpFreeDict:
+			case OpFreeString, OpFreeArray, OpFreeDict, OpFreeAny:
 				return true
 			}
 		}

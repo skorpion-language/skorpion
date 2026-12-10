@@ -117,20 +117,25 @@ static sk_any __sk__json_parse_object(JsonParser* p) {
     while (p->pos < p->len) {
         __sk__json_skip_ws(p);
         char* key = __sk__json_parse_string_raw(p);
-        if (!key) return any_null();
+        if (!key) { sk_dict_deep_free(d); return any_null(); }
 
         __sk__json_skip_ws(p);
-        if (p->pos >= p->len || p->src[p->pos] != ':') { free(key); return any_null(); }
+        if (p->pos >= p->len || p->src[p->pos] != ':') {
+            free(key);
+            sk_dict_deep_free(d);
+            return any_null();
+        }
         p->pos++;
 
         sk_any val = __sk__json_parse_value(p);
-        sk_dict_set(d, sk_string_new(key), val);
+        sk_dict_set(d, SK_LITERAL(key), val);
         free(key);
 
         __sk__json_skip_ws(p);
-        if (p->pos >= p->len) return any_null();
+        if (p->pos >= p->len) { sk_dict_deep_free(d); return any_null(); }
         if (p->src[p->pos] == ',') { p->pos++; continue; }
         if (p->src[p->pos] == '}') { p->pos++; break; }
+        sk_dict_deep_free(d);
         return any_null();
     }
 
@@ -145,21 +150,24 @@ static sk_any __sk__json_parse_array(JsonParser* p) {
 
     if (p->pos < p->len && p->src[p->pos] == ']') {
         p->pos++;
-        return any_arr(sk_arr_new(a));
+        sk_any r; r.type = 5; r.prec = -1; r.__is_null = 0; r.data.p = a;
+        return r;
     }
 
     while (p->pos < p->len) {
         sk_any val = __sk__json_parse_value(p);
-        sk_array_push_any(a, val);
+        sk_array_push(a, &val);
 
         __sk__json_skip_ws(p);
-        if (p->pos >= p->len) return any_null();
+        if (p->pos >= p->len) { sk_array_deep_free(a); return any_null(); }
         if (p->src[p->pos] == ',') { p->pos++; continue; }
         if (p->src[p->pos] == ']') { p->pos++; break; }
+        sk_array_deep_free(a);
         return any_null();
     }
 
-    return any_arr(sk_arr_new(a));
+    sk_any r; r.type = 5; r.prec = -1; r.__is_null = 0; r.data.p = a;
+    return r;
 }
 
 static sk_any __sk__json_parse_value(JsonParser* p) {
@@ -174,7 +182,7 @@ static sk_any __sk__json_parse_value(JsonParser* p) {
         char* s = __sk__json_parse_string_raw(p);
         if (!s) return any_null();
         sk_string res = sk_string_new_take(s);
-        return any_string(res);
+        return any_string_take(res);
     }
     if (c == 't' && p->pos + 4 <= p->len && strncmp(&p->src[p->pos], "true", 4) == 0) {
         p->pos += 4;
@@ -231,6 +239,7 @@ static sk_any __sk__json_parse(const char* src) {
 
     __sk__json_skip_ws(&p);
     if (p.pos != p.len) {
+        sk_any_deep_free(&res);
         return any_null();
     }
     return res;
@@ -344,8 +353,11 @@ static void __sk__json_write_any(JsonOut* o, sk_any a) {
         case 8: {
             sk_dict* d = (sk_dict*)a.data.p;
             __sk__json_out_push(o, "{", 1);
-            for (int i = 0; i < d->length; i++) {
-                if (i > 0) __sk__json_out_push(o, ",", 1);
+            int first = 1;
+            for (int i = 0; i < d->capacity; i++) {
+                if (d->entries[i].key == NULL) continue;
+                if (!first) __sk__json_out_push(o, ",", 1);
+                first = 0;
                 __sk__json_escape(o, d->entries[i].key);
                 __sk__json_out_push(o, ":", 1);
                 __sk__json_write_any(o, d->entries[i].value);
@@ -398,11 +410,12 @@ dict parse(string text) {
     }
 
     if (res.type == 8) {
-        return any_to_dict(res);
+        sk_dict* d = (sk_dict*)res.data.p;
+        return sk_dict_ref_new(d);
     }
 
     sk_dict* d = sk_dict_new();
-    sk_dict_set(d, sk_string_new("value"), res);
+    sk_dict_set(d, SK_LITERAL("value"), res);
     return sk_dict_ref_new(d);
   ~~~
   return {}
@@ -472,11 +485,12 @@ dict parseFile(string path) {
     free(content);
 
     if (res.type == 8) {
-        return any_to_dict(res);
+        sk_dict* d = (sk_dict*)res.data.p;
+        return sk_dict_ref_new(d);
     }
 
     sk_dict* d = sk_dict_new();
-    sk_dict_set(d, sk_string_new("value"), res);
+    sk_dict_set(d, SK_LITERAL("value"), res);
     return sk_dict_ref_new(d);
   ~~~
   return {}
@@ -570,7 +584,10 @@ bool isValid(string text) {
     sk_any res = __sk__json_parse_value(&p);
     __sk__json_skip_ws(&p);
 
-    if (p.pos != p.len) return sk_bool_new(0);
+    if (p.pos != p.len) {
+        sk_any_deep_free(&res);
+        return sk_bool_new(0);
+    }
 
     if (res.type == 6) {
         JsonParser p2;
@@ -578,11 +595,11 @@ bool isValid(string text) {
         p2.pos = 0;
         p2.len = (int)strlen(text.value);
         __sk__json_skip_ws(&p2);
-        if (p2.pos + 4 <= p2.len && strncmp(&p2.src[p2.pos], "null", 4) == 0) {
-            return sk_bool_new(1);
-        }
-        return sk_bool_new(0);
+        int ok = (p2.pos + 4 <= p2.len && strncmp(&p2.src[p2.pos], "null", 4) == 0);
+        sk_any_deep_free(&res);
+        return sk_bool_new(ok);
     }
+    sk_any_deep_free(&res);
     return sk_bool_new(1);
   ~~~
   return false
@@ -614,7 +631,7 @@ bool isValidFile(string path) {
     sk_any res = __sk__json_parse_value(&p);
     __sk__json_skip_ws(&p);
 
-    bool ok = 1;
+    int ok = 1;
     if (p.pos != p.len) ok = 0;
     if (res.type == 6) {
         JsonParser p2;
@@ -627,6 +644,7 @@ bool isValidFile(string path) {
         }
     }
 
+    sk_any_deep_free(&res);
     free(buf);
     return sk_bool_new(ok);
   ~~~

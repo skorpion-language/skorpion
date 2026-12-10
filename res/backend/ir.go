@@ -229,6 +229,7 @@ type IRFunction struct {
 	DictKeyTypes   map[string]map[string]string // имя dict-переменной → {key → type}
 	Instructions   []IRInstruction
 	ReturnsOwned   bool
+	ConsumedParams map[int]bool
 }
 
 // IRLocal — локальная переменная: тип + имя.

@@ -8,11 +8,12 @@ import (
 )
 
 type CodeGenerator struct {
-	IR          *IRProgram
-	CSource     strings.Builder
-	Includes    []string
-	InitRuntime strings.Builder
-	initCounter int
+	IR            *IRProgram
+	CSource       strings.Builder
+	Includes      []string
+	InitRuntime   strings.Builder
+	initCounter   int
+	mainArgsArray string
 }
 
 func NewCodeGenerator(ir *IRProgram) *CodeGenerator {
@@ -507,6 +508,7 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("    sk_array_push(a, &copy);")
 	cg.writeLine("}")
 	cg.writeLine("void sk_array_push_arr(sk_array* a, sk_arr v) { sk_arr copy = v.__is_null ? SK_NULL_arr : sk_arr_new(sk_array_deep_copy(v.value)); sk_array_push(a, &copy); }")
+	cg.writeLine("void sk_array_push_dict(sk_array* a, sk_dict_ref v) { sk_dict_ref copy = v.__is_null ? SK_NULL_dict : sk_dict_ref_new(sk_dict_deep_copy(v.value)); sk_array_push(a, &copy); }")
 	cg.writeLine("void* sk_array_get(sk_array* a, int index) {")
 	cg.writeLine("    if (index < 0 || index >= a->length) return NULL;")
 	cg.writeLine("    return (char*)a->data + index * a->elem_size;")
@@ -821,7 +823,13 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("")
 	cg.writeLine("sk_any sk_any_add(sk_any a, sk_any b) {")
 	cg.writeLine("    if (a.type == 6 || b.type == 6) return any_null();")
-	cg.writeLine("    if (a.type == 1 || b.type == 1) return any_string(sk_string_concat(any_to_string(a), any_to_string(b)));")
+	cg.writeLine("    if (a.type == 1 || b.type == 1) {")
+	cg.writeLine("        sk_string sa = any_to_string(a);")
+	cg.writeLine("        sk_string sb = any_to_string(b);")
+	cg.writeLine("        sk_string r = sk_string_concat(sa, sb);")
+	cg.writeLine("        free(sa.value); free(sb.value);")
+	cg.writeLine("        return any_string_take(r);")
+	cg.writeLine("    }")
 	cg.writeLine("    if (a.type == 3 || b.type == 3) return any_double(sk_double_add(any_to_double(a), any_to_double(b)));")
 	cg.writeLine("    if (a.type == 2 || b.type == 2) return any_float(sk_float_add(any_to_float(a), any_to_float(b)));")
 	cg.writeLine("    if (a.type == 0 && b.type == 0) return any_int(sk_int_add(any_to_int(a), any_to_int(b)));")
@@ -900,26 +908,18 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("    if (a.type == 6 || b.type == 6) return SK_NULL_bool;")
 	cg.writeLine("    if (a.type != b.type) return sk_bool_new(0);")
 	cg.writeLine("    switch (a.type) {")
-	cg.writeLine("        case 0: return sk_int_eq(any_to_int(a), any_to_int(b));")
-	cg.writeLine("        case 1: return sk_string_eq(any_to_string(a), any_to_string(b));")
-	cg.writeLine("        case 2: return sk_float_eq(any_to_float(a), any_to_float(b));")
-	cg.writeLine("        case 3: return sk_double_eq(any_to_double(a), any_to_double(b));")
-	cg.writeLine("        case 4: return sk_bool_eq(any_to_bool(a), any_to_bool(b));")
+	cg.writeLine("        case 0: return sk_bool_new(a.data.i == b.data.i);")
+	cg.writeLine("        case 1: return sk_bool_new(a.data.s && b.data.s && strcmp(a.data.s, b.data.s) == 0);")
+	cg.writeLine("        case 2: return sk_bool_new(a.data.f == b.data.f);")
+	cg.writeLine("        case 3: return sk_bool_new(a.data.d == b.data.d);")
+	cg.writeLine("        case 4: return sk_bool_new(a.data.b == b.data.b);")
 	cg.writeLine("    }")
 	cg.writeLine("    return SK_NULL_bool;")
 	cg.writeLine("}")
 	cg.writeLine("sk_bool sk_any_ne(sk_any a, sk_any b) {")
-	cg.writeLine("    if (a.__is_null == 2 || b.__is_null == 2) return sk_bool_new(!(a.__is_null == 2 && b.__is_null == 2));")
-	cg.writeLine("    if (a.type == 6 || b.type == 6) return SK_NULL_bool;")
-	cg.writeLine("    if (a.type != b.type) return sk_bool_new(1);")
-	cg.writeLine("    switch (a.type) {")
-	cg.writeLine("        case 0: return sk_int_ne(any_to_int(a), any_to_int(b));")
-	cg.writeLine("        case 1: return sk_string_ne(any_to_string(a), any_to_string(b));")
-	cg.writeLine("        case 2: return sk_float_ne(any_to_float(a), any_to_float(b));")
-	cg.writeLine("        case 3: return sk_double_ne(any_to_double(a), any_to_double(b));")
-	cg.writeLine("        case 4: return sk_bool_ne(any_to_bool(a), any_to_bool(b));")
-	cg.writeLine("    }")
-	cg.writeLine("    return SK_NULL_bool;")
+	cg.writeLine("    sk_bool eq = sk_any_eq(a, b);")
+	cg.writeLine("    if (eq.__is_null) return SK_NULL_bool;")
+	cg.writeLine("    return sk_bool_new(!eq.value);")
 	cg.writeLine("}")
 	cg.writeLine("")
 	cg.writeLine("sk_bool sk_bool_eq(sk_bool a, sk_bool b) { if (a.__is_null || b.__is_null) return SK_NULL_bool; return sk_bool_new(a.value == b.value); }")
@@ -980,6 +980,10 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("            sk_arr* v = (sk_arr*)elem;")
 	cg.writeLine("            if (v->__is_null) SK_APPEND_STR(\"null\");")
 	cg.writeLine("            else { sk_string s = sk_array_to_string(v->value); SK_APPEND_STR(s.value); free(s.value); }")
+	cg.writeLine("        } else if (a->elem_type == 8) {")
+	cg.writeLine("            sk_dict_ref* v = (sk_dict_ref*)elem;")
+	cg.writeLine("            if (v->__is_null) SK_APPEND_STR(\"null\");")
+	cg.writeLine("            else { sk_string s = any_to_string(any_dict(*v)); SK_APPEND_STR(s.value); free(s.value); }")
 	cg.writeLine("        }")
 	cg.writeLine("    }")
 	cg.writeLine("    SK_APPEND_STR(\"]\");")
@@ -995,55 +999,38 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("}")
 	cg.writeLine("")
 	cg.writeLine("sk_array* sk_array_deep_copy(sk_array* a) {")
-	cg.writeLine("    sk_array* new = sk_array_new(a->elem_size, a->elem_type);")
+	cg.writeLine("    if (!a) return NULL;")
+	cg.writeLine("    sk_array* copy = sk_array_new(a->elem_size, a->elem_type);")
 	cg.writeLine("    for (int i = 0; i < a->length; i++) {")
 	cg.writeLine("        void* elem = sk_array_get(a, i);")
 	cg.writeLine("        switch (a->elem_type) {")
-	cg.writeLine("            case 0: { sk_int* v = (sk_int*)elem; sk_array_push_int(new, *v); break; }")
-	cg.writeLine("            case 1: { sk_string* v = (sk_string*)elem; sk_string c = v->__is_null ? SK_NULL_string : sk_string_new(v->value); sk_array_push_string(new, c); break; }")
-	cg.writeLine("            case 2: { sk_float* v = (sk_float*)elem; sk_array_push_float(new, *v); break; }")
-	cg.writeLine("            case 3: { sk_double* v = (sk_double*)elem; sk_array_push_double(new, *v); break; }")
-	cg.writeLine("            case 4: { sk_bool* v = (sk_bool*)elem; sk_array_push_bool(new, *v); break; }")
-	cg.writeLine("            case 5: {")
-	cg.writeLine("                sk_any* v = (sk_any*)elem;")
-	cg.writeLine("                sk_any c;")
-	cg.writeLine("                if (v->type == 6) c = any_null();")
-	cg.writeLine("                else if (v->type == 1) c = any_string(sk_string_new(v->data.s));")
-	cg.writeLine("                else if (v->type == 5) c = any_arr(sk_arr_new(sk_array_deep_copy((sk_array*)v->data.p)));")
-	cg.writeLine("                else c = *v;")
-	cg.writeLine("                sk_array_push_any(new, c);")
-	cg.writeLine("                break;")
-	cg.writeLine("            }")
-	cg.writeLine("            case 7: { sk_char* v = (sk_char*)elem; sk_array_push_char(new, *v); break; }")
-	cg.writeLine("            case 6: {")
-	cg.writeLine("                sk_arr* v = (sk_arr*)elem;")
-	cg.writeLine("                sk_arr c = v->__is_null ? SK_NULL_arr : sk_arr_new(sk_array_deep_copy(v->value));")
-	cg.writeLine("                sk_array_push_arr(new, c);")
-	cg.writeLine("                break;")
-	cg.writeLine("            }")
+	cg.writeLine("            case 0: sk_array_push_int(copy, *(sk_int*)elem); break;")
+	cg.writeLine("            case 1: sk_array_push_string(copy, *(sk_string*)elem); break;")
+	cg.writeLine("            case 2: sk_array_push_float(copy, *(sk_float*)elem); break;")
+	cg.writeLine("            case 3: sk_array_push_double(copy, *(sk_double*)elem); break;")
+	cg.writeLine("            case 4: sk_array_push_bool(copy, *(sk_bool*)elem); break;")
+	cg.writeLine("            case 5: sk_array_push_any(copy, *(sk_any*)elem); break;")
+	cg.writeLine("            case 6: sk_array_push_arr(copy, *(sk_arr*)elem); break;")
+	cg.writeLine("            case 7: sk_array_push_char(copy, *(sk_char*)elem); break;")
+	cg.writeLine("            case 8: sk_array_push_dict(copy, *(sk_dict_ref*)elem); break;")
 	cg.writeLine("        }")
 	cg.writeLine("    }")
-	cg.writeLine("    return new;")
+	cg.writeLine("    return copy;")
 	cg.writeLine("}")
 	cg.writeLine("void sk_array_deep_free(sk_array* a) {")
 	cg.writeLine("    if (!a) return;")
 	cg.writeLine("    for (int i = 0; i < a->length; i++) {")
 	cg.writeLine("        void* elem = sk_array_get(a, i);")
 	cg.writeLine("        switch (a->elem_type) {")
-	cg.writeLine("            case 1: { sk_string* v = (sk_string*)elem; if (!v->__is_null && v->value) free(v->value); break; }")
-	cg.writeLine("            case 5: {")
-	cg.writeLine("                sk_any* v = (sk_any*)elem;")
-	cg.writeLine("                if (v->type == 1 && v->data.s) free(v->data.s);")
-	cg.writeLine("                else if (v->type == 5 && v->data.p) sk_array_deep_free((sk_array*)v->data.p);")
-	cg.writeLine("                break;")
-	cg.writeLine("            }")
-	cg.writeLine("            case 6: { sk_arr* v = (sk_arr*)elem; if (!v->__is_null) sk_array_deep_free(v->value); break; }")
+	cg.writeLine("            case 1: { sk_string* v = (sk_string*)elem; if (v->value) { free(v->value); v->value = NULL; } break; }")
+	cg.writeLine("            case 5: sk_any_deep_free((sk_any*)elem); break;")
+	cg.writeLine("            case 6: { sk_arr* v = (sk_arr*)elem; if (v->value) { sk_array_deep_free(v->value); v->value = NULL; } break; }")
+	cg.writeLine("            case 8: { sk_dict_ref* v = (sk_dict_ref*)elem; if (v->value) { sk_dict_deep_free(v->value); v->value = NULL; } break; }")
 	cg.writeLine("        }")
 	cg.writeLine("    }")
 	cg.writeLine("    free(a->data);")
 	cg.writeLine("    free(a);")
 	cg.writeLine("}")
-	cg.writeLine("")
 	cg.writeLine("typedef struct SkError {")
 	cg.writeLine("    const char* __type;")
 	cg.writeLine("    sk_string msg;")
@@ -1259,14 +1246,17 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 	}
 	cg.writeLine("// ==== Async wrappers ====")
 	cg.writeLine("")
+
 	for _, fn := range asyncFns {
 		ctxName := "__sk__async_ctx_" + fn.Name
 		runName := "__sk__async_run_" + fn.Name
 		startName := "__sk__async_start_" + fn.Name
+
 		outType := cg.typeToC(fn.ReturnType)
 		if fn.ReturnType == "void" {
 			outType = "sk_int"
 		}
+
 		cg.writeLine(fmt.Sprintf("typedef struct %s {", ctxName))
 		cg.writeLine(fmt.Sprintf("    %s* out;", outType))
 		for i, p := range fn.Params {
@@ -1274,6 +1264,7 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 		}
 		cg.writeLine(fmt.Sprintf("} %s;", ctxName))
 		cg.writeLine("")
+
 		cg.writeLine(fmt.Sprintf("void* %s(void* __p) {", runName))
 		cg.writeLine(fmt.Sprintf("    %s* c = (%s*)__p;", ctxName, ctxName))
 		cg.writeLine("    SkTryFrame frame;")
@@ -1285,14 +1276,17 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 		cg.writeLine(fmt.Sprintf("        fprintf(stderr, \"Panicked with error (%%s) in async function '%s'\\n\", __t);", fn.Name))
 		cg.writeLine("        exit(1);")
 		cg.writeLine("    }")
+
 		argList := []string{}
 		for i := range fn.Params {
 			argList = append(argList, fmt.Sprintf("c->arg%d", i))
 		}
 		argStr := strings.Join(argList, ", ")
+
 		if fn.ReturnType == "void" {
 			cg.writeLine(fmt.Sprintf("    %s(%s);", fn.CName, argStr))
 			cg.writeLine("    sk_try_pop(&frame);")
+			cg.emitAsyncArgFrees(&fn)
 			cg.writeLine("    if (c->out) {")
 			cg.writeLine("        sk_int __r = sk_int_new(0);")
 			cg.writeLine("        *c->out = __r;")
@@ -1301,6 +1295,7 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 		} else {
 			cg.writeLine(fmt.Sprintf("    %s __r = %s(%s);", outType, fn.CName, argStr))
 			cg.writeLine("    sk_try_pop(&frame);")
+			cg.emitAsyncArgFrees(&fn)
 			cg.writeLine("    if (c->out) {")
 			cg.writeLine("        *c->out = __r;")
 			cg.writeLine("        atomic_store(&c->out->__is_null, __r.__is_null);")
@@ -1310,6 +1305,7 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 		cg.writeLine("    return NULL;")
 		cg.writeLine("}")
 		cg.writeLine("")
+
 		startParams := []string{fmt.Sprintf("%s* out", outType)}
 		for _, p := range fn.Params {
 			startParams = append(startParams, fmt.Sprintf("%s %s", cg.typeToC(p.Type), p.Name))
@@ -1318,13 +1314,48 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 		cg.writeLine(fmt.Sprintf("    %s* c = malloc(sizeof(%s));", ctxName, ctxName))
 		cg.writeLine("    c->out = out;")
 		for i, p := range fn.Params {
-			cg.writeLine(fmt.Sprintf("    c->arg%d = %s;", i, p.Name))
+			cg.writeLine(fmt.Sprintf("    c->arg%d = %s;", i, cg.asyncArgCopyExpr(p.Type, p.Name)))
 		}
 		cg.writeLine("    pthread_t __t;")
 		cg.writeLine(fmt.Sprintf("    pthread_create(&__t, NULL, %s, c);", runName))
 		cg.writeLine("    pthread_detach(__t);")
 		cg.writeLine("}")
 		cg.writeLine("")
+	}
+}
+
+// asyncArgCopyExpr — heap-аргументы копируются, чтобы поток не шарил буферы с вызывающим.
+func (cg *CodeGenerator) asyncArgCopyExpr(t, name string) string {
+	switch {
+	case t == "string":
+		return fmt.Sprintf("sk_string_new(%s.value)", name)
+	case utils.IsArrayType(t) || t == "arr":
+		return fmt.Sprintf("(%s.__is_null ? SK_NULL_arr : sk_arr_new(sk_array_deep_copy(%s.value)))", name, name)
+	case t == "dict":
+		return fmt.Sprintf("(%s.__is_null ? SK_NULL_dict : sk_dict_ref_new(sk_dict_deep_copy(%s.value)))", name, name)
+	case t == "any" || utils.IsUnionType(t):
+		return fmt.Sprintf("sk_any_deep_copy(%s)", name)
+	}
+	return name
+}
+
+// emitAsyncArgFrees — освобождаем копию аргумента, только если callee его не забрал.
+func (cg *CodeGenerator) emitAsyncArgFrees(fn *IRFunction) {
+	for i, p := range fn.Params {
+		if fn.ConsumedParams != nil && fn.ConsumedParams[i] {
+			continue
+		}
+		arg := fmt.Sprintf("c->arg%d", i)
+		switch {
+		case p.Type == "string":
+			cg.writeLine(fmt.Sprintf("    if (%s.value) { free(%s.value); %s.value = NULL; }", arg, arg, arg))
+		case utils.IsArrayType(p.Type) || p.Type == "arr":
+			cg.writeLine(fmt.Sprintf("    sk_array_deep_free(%s.value); %s.value = NULL;", arg, arg))
+		case p.Type == "dict":
+			cg.writeLine(fmt.Sprintf("    sk_dict_deep_free(%s.value); %s.value = NULL;", arg, arg))
+		case p.Type == "any" || utils.IsUnionType(p.Type):
+			cg.writeLine(fmt.Sprintf("    sk_any_deep_free(&%s);", arg))
+		}
 	}
 }
 
@@ -1356,7 +1387,7 @@ func (cg *CodeGenerator) renderGlobalRuntimeInit(name, skType string, init IRGlo
 		for _, entry := range init.Entries {
 			keyStr := fmt.Sprintf("%q", entry.Key)
 			valExpr := cg.renderAnyExpr(entry.Value, indent)
-			cg.InitRuntime.WriteString(fmt.Sprintf("%ssk_dict_set(%s.value, sk_string_new(%s), %s);\n", indent, name, keyStr, valExpr))
+			cg.InitRuntime.WriteString(fmt.Sprintf("%ssk_dict_set(%s.value, SK_LITERAL(%s), %s);\n", indent, name, keyStr, valExpr))
 		}
 	case GlobalArray:
 		elemType := init.ElemType
@@ -1396,7 +1427,7 @@ func (cg *CodeGenerator) renderAnyExpr(init IRGlobalInit, indent string) string 
 		case "double":
 			return fmt.Sprintf("any_double(sk_double_new(%s))", init.FloatVal)
 		case "string":
-			return fmt.Sprintf("any_string(sk_string_new(%q))", init.StrVal)
+			return fmt.Sprintf("any_string(SK_LITERAL(%q))", init.StrVal)
 		case "char":
 			return fmt.Sprintf("any_char(%d)", init.CharVal)
 		case "bool":
@@ -1432,7 +1463,7 @@ func (cg *CodeGenerator) renderAnyExpr(init IRGlobalInit, indent string) string 
 	case GlobalDouble:
 		return fmt.Sprintf("any_double(sk_double_new(%s))", init.FloatVal)
 	case GlobalString:
-		return fmt.Sprintf("any_string(sk_string_new(%q))", init.StrVal)
+		return fmt.Sprintf("any_string(SK_LITERAL(%q))", init.StrVal)
 	case GlobalChar:
 		return fmt.Sprintf("any_char(%d)", init.CharVal)
 	case GlobalBool:
@@ -1640,12 +1671,14 @@ func (cg *CodeGenerator) renderGlobalAny(name string, init IRGlobalInit, prelude
 func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 	isMain := fn.Name == "main"
 	hasDefers := len(fn.DeferCalls) > 0
+
 	var returnType string
 	if isMain {
 		returnType = "int"
 	} else {
 		returnType = cg.typeToC(fn.ReturnType)
 	}
+
 	params := []string{}
 	if isMain {
 		params = append(params, "int argc", "char** argv")
@@ -1658,11 +1691,15 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 	if paramsStr == "" {
 		paramsStr = "void"
 	}
+
 	if hasDefers {
 		cg.generateDeferHelpers(fn)
 	}
+
 	cg.writeLine(fmt.Sprintf("%s %s(%s) {", returnType, fn.CName, paramsStr))
+
 	if isMain {
+		cg.mainArgsArray = ""
 		cg.writeLine("    __sk__argc = argc;")
 		cg.writeLine("    __sk__argv = argv;")
 		cg.writeLine("    (void)argc;")
@@ -1679,6 +1716,7 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 		}
 		if len(fn.Params) == 1 && utils.IsArrayType(fn.Params[0].Type) {
 			argName := fn.Params[0].Name
+			cg.mainArgsArray = argName + "__arr"
 			cg.writeLine(fmt.Sprintf("    sk_array* %s__arr = sk_array_new(sizeof(sk_string), 1);", argName))
 			cg.writeLine("    for (int i = 1; i < argc; i++) {")
 			cg.writeLine("        sk_string s = sk_string_new(argv[i]);")
@@ -1688,12 +1726,19 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 			cg.writeLine("")
 		}
 	}
+
 	if len(fn.Locals) > 0 {
 		for _, local := range fn.Locals {
-			cg.writeLine(fmt.Sprintf("    %s %s;", cg.typeToC(local.Type), local.Name))
+			cType := cg.typeToC(local.Type)
+			if init := cg.heapZeroInit(local.Type); init != "" {
+				cg.writeLine(fmt.Sprintf("    %s %s = %s;", cType, local.Name, init))
+			} else {
+				cg.writeLine(fmt.Sprintf("    %s %s;", cType, local.Name))
+			}
 		}
 		cg.writeLine("")
 	}
+
 	if hasDefers {
 		cg.writeLine("    // ==== Defers ====")
 		cg.writeLine(fmt.Sprintf("    void* __sk__defer_ctx[%d];", len(fn.DeferCalls)))
@@ -1711,16 +1756,19 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 		cg.writeLine("    __sk__defer_frame.count = 0;")
 		cg.writeLine("")
 	}
+
 	if hasDefers && fn.ReturnType != "void" && !isMain {
 		cg.writeLine(fmt.Sprintf("    %s __sk__ret_val;", cg.typeToC(fn.ReturnType)))
 		cg.writeLine("")
 	}
+
 	for _, ins := range fn.Instructions {
 		cg.emit(&ins, fn)
 	}
+
 	if hasDefers {
 		cg.writeLine("")
-		cg.writeLine("    __sk__defer_label:")
+		cg.writeLine("__sk__defer_label:")
 		cg.writeLine("    __sk__run_defers(__sk__defer_fn, __sk__defer_ctx, __sk__defer_count);")
 		cg.writeLine("    sk_defer_pop();")
 		for _, copyVar := range fn.DeferCopies {
@@ -1733,6 +1781,9 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 		}
 		cg.writeLine("")
 		if isMain {
+			if cg.mainArgsArray != "" {
+				cg.writeLine(fmt.Sprintf("    sk_array_deep_free(%s);", cg.mainArgsArray))
+			}
 			cg.writeLine("    return 0;")
 		} else if fn.ReturnType == "void" {
 			cg.writeLine("    return;")
@@ -1743,6 +1794,7 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 		cg.writeLine("")
 		return
 	}
+
 	needReturn := true
 	if len(fn.Instructions) > 0 {
 		lastOp := fn.Instructions[len(fn.Instructions)-1].Op
@@ -1751,6 +1803,9 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 		}
 	}
 	if needReturn {
+		if isMain && cg.mainArgsArray != "" {
+			cg.writeLine(fmt.Sprintf("    sk_array_deep_free(%s);", cg.mainArgsArray))
+		}
 		if returnType == "void" {
 			cg.writeLine("    return;")
 		} else if isMain {
@@ -1761,6 +1816,20 @@ func (cg *CodeGenerator) generateFunction(fn *IRFunction) {
 	}
 	cg.writeLine("}")
 	cg.writeLine("")
+}
+
+func (cg *CodeGenerator) heapZeroInit(t string) string {
+	switch {
+	case utils.IsUnionType(t) || t == "any":
+		return "SK_NULL_any"
+	case utils.IsArrayType(t) || t == "arr":
+		return "SK_NULL_arr"
+	case t == "dict":
+		return "SK_NULL_dict"
+	case t == "string":
+		return "SK_NULL_string"
+	}
+	return ""
 }
 
 func (cg *CodeGenerator) freeOpForType(t, varName string) string {
@@ -1994,13 +2063,13 @@ func (cg *CodeGenerator) emit(ins *IRInstruction, fn *IRFunction) {
 	case OpDictGet:
 		cg.writeLine(fmt.Sprintf("%s%s = sk_dict_get(%s.value, %s);", indent, ins.Result, ins.Arg1, ins.Arg2))
 	case OpFreeString:
-		cg.writeLine(fmt.Sprintf("%sfree(%s.value);", indent, ins.Arg1))
+		cg.writeLine(fmt.Sprintf("%sif (%s.value) { free(%s.value); %s.value = NULL; }", indent, ins.Arg1, ins.Arg1, ins.Arg1))
 	case OpFreeAny:
 		cg.writeLine(fmt.Sprintf("%ssk_any_free(&%s);", indent, ins.Arg1))
 	case OpFreeArray:
-		cg.writeLine(fmt.Sprintf("%ssk_array_deep_free(%s.value);", indent, ins.Arg1))
+		cg.writeLine(fmt.Sprintf("%ssk_array_deep_free(%s.value); %s.value = NULL;", indent, ins.Arg1, ins.Arg1))
 	case OpFreeDict:
-		cg.writeLine(fmt.Sprintf("%ssk_dict_deep_free(%s.value);", indent, ins.Arg1))
+		cg.writeLine(fmt.Sprintf("%ssk_dict_deep_free(%s.value); %s.value = NULL;", indent, ins.Arg1, ins.Arg1))
 	case OpCall:
 		cg.emitCall(ins)
 	case OpLabel:
@@ -2027,9 +2096,12 @@ func (cg *CodeGenerator) emit(ins *IRInstruction, fn *IRFunction) {
 			if ins.Arg1 != "" {
 				cg.writeLine(fmt.Sprintf("%sreturn %s;", indent, ins.Arg1))
 			} else if fn.Name == "main" {
-				cg.writeLine("%sreturn 0;", indent)
+				if cg.mainArgsArray != "" {
+					cg.writeLine(fmt.Sprintf("%ssk_array_deep_free(%s);", indent, cg.mainArgsArray))
+				}
+				cg.writeLine(fmt.Sprintf("%sreturn 0;", indent))
 			} else {
-				cg.writeLine("%sreturn;", indent)
+				cg.writeLine(fmt.Sprintf("%sreturn;", indent))
 			}
 		}
 	case OpFormatPrec:
@@ -2438,6 +2510,8 @@ func (cg *CodeGenerator) anyWrapperFor(skType string) string {
 		return "any_int"
 	case "string":
 		return "any_string"
+	case "string_take":
+		return "any_string_take"
 	case "char":
 		return "any_char"
 	case "float":
@@ -2446,7 +2520,7 @@ func (cg *CodeGenerator) anyWrapperFor(skType string) string {
 		return "any_double"
 	case "bool":
 		return "any_bool"
-	case "dict":
+	case "dict", "dict_take":
 		return "any_dict"
 	}
 	return "any_int"
@@ -2500,6 +2574,9 @@ func (cg *CodeGenerator) copyExpr(skType, fromVar string) string {
 	}
 	if skType == "string" {
 		return fmt.Sprintf("sk_string_new(%s.value)", fromVar)
+	}
+	if skType == "any" || utils.IsUnionType(skType) {
+		return fmt.Sprintf("sk_any_deep_copy(%s)", fromVar)
 	}
 	return fromVar
 }
@@ -2661,12 +2738,19 @@ func (cg *CodeGenerator) globalInitializer(skType, value string) string {
 }
 
 func GenerateConfigC(cfg *front.Config) string {
+	if cfg == nil {
+		return ""
+	}
 	var sb strings.Builder
 	sb.WriteString("// Generated from manifest.spc\n")
 	sb.WriteString("static sk_dict* __sk__config_dict = NULL;\n")
+	sb.WriteString("static void __sk__config_cleanup(void) {\n")
+	sb.WriteString("    if (__sk__config_dict) { sk_dict_deep_free(__sk__config_dict); __sk__config_dict = NULL; }\n")
+	sb.WriteString("}\n")
 	sb.WriteString("sk_dict_ref __sk__get_config(void) {\n")
 	sb.WriteString("    if (__sk__config_dict == NULL) {\n")
 	sb.WriteString("        __sk__config_dict = sk_dict_new();\n")
+	sb.WriteString("        atexit(__sk__config_cleanup);\n")
 	for _, key := range cfg.VarOrder {
 		val, ok := cfg.Vars[key]
 		if !ok {
@@ -2681,7 +2765,9 @@ func GenerateConfigC(cfg *front.Config) string {
 			for _, elem := range v {
 				sb.WriteString(fmt.Sprintf("        sk_array_push_string(%s, SK_LITERAL(%q));\n", tmp, elem))
 			}
+			// any_arr делает deep copy — исходный временный массив освобождаем.
 			sb.WriteString(fmt.Sprintf("        sk_dict_set(__sk__config_dict, SK_LITERAL(%q), any_arr(sk_arr_new(%s)));\n", key, tmp))
+			sb.WriteString(fmt.Sprintf("        sk_array_deep_free(%s);\n", tmp))
 		}
 	}
 	sb.WriteString("    }\n")

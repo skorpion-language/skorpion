@@ -287,11 +287,11 @@ arr[string] slice(string line, int pos) {
     memcpy(left, s, byte_pos);
     left[byte_pos] = '\0';
     sk_string s_left = sk_string_new_take(left);
-    sk_array_push_string(arr, s_left);
+    sk_array_push(arr, &s_left);
 
     // Вторая часть: [byte_pos, конец)
     sk_string s_right = sk_string_new(s + byte_pos);
-    sk_array_push_string(arr, s_right);
+    sk_array_push(arr, &s_right);
 
     return sk_arr_new(arr);
   ~~~
@@ -319,7 +319,7 @@ arr[string] crash(string line, string symbol) {
     if (found == NULL) {
         // Разделитель не найден — возвращаем [line]
         sk_string s_all = sk_string_new(line.value);
-        sk_array_push_string(arr, s_all);
+        sk_array_push_string(arr, &s_all);
         return sk_arr_new(arr);
     }
 
@@ -329,17 +329,17 @@ arr[string] crash(string line, string symbol) {
     memcpy(part, line.value, part_len);
     part[part_len] = '\0';
     sk_string s_part = sk_string_new_take(part);
-    sk_array_push_string(arr, s_part);
+    sk_array_push_string(arr, &s_part);
 
     // Сам разделитель
     sk_string s_sep = sk_string_new(symbol.value);
-    sk_array_push_string(arr, s_sep);
+    sk_array_push_string(arr, &s_sep);
 
     // Весь хвост после разделителя — одной строкой
     const char* tail = found + strlen(symbol.value);
     if (*tail != '\0') {
         sk_string s_tail = sk_string_new(tail);
-        sk_array_push_string(arr, s_tail);
+        sk_array_push_string(arr, &s_tail);
     }
 
     return sk_arr_new(arr);
@@ -376,11 +376,11 @@ arr[string] crashAll(string line, string symbol) {
         memcpy(part, cur, part_len);
         part[part_len] = '\0';
         sk_string s_part = sk_string_new_take(part);
-        sk_array_push_string(arr, s_part);
+        sk_array_push_string(arr, &s_part);
 
         // Сам разделитель
         sk_string s_sep = sk_string_new(symbol.value);
-        sk_array_push_string(arr, s_sep);
+        sk_array_push_string(arr, &s_sep);
 
         cur = found + sep_len;
     }
@@ -388,7 +388,7 @@ arr[string] crashAll(string line, string symbol) {
     // Хвост после последнего разделителя
     if (*cur != '\0') {
         sk_string s_tail = sk_string_new(cur);
-        sk_array_push_string(arr, s_tail);
+        sk_array_push_string(arr, &s_tail);
     }
 
     return sk_arr_new(arr);
@@ -414,7 +414,7 @@ arr[string] chars(string line) {
         memcpy(buf, &s[i], len);
         buf[len] = '\0';
         sk_string c = sk_string_new_take(buf);
-        sk_array_push_string(arr, c);
+        sk_array_push_string(arr, &c);
         i += len;
     }
     return sk_arr_new(arr);

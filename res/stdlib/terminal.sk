@@ -58,9 +58,11 @@ string run(string cmd) {
     while ((n = fread(buf + len, 1, cap - len - 1, pipe)) > 0) {
         len += n;
         if (len + 1 >= cap) {
-            cap *= 2;
-            buf = realloc(buf, cap);
-            if (!buf) break;
+            size_t newcap = cap * 2;
+            char* nb = realloc(buf, newcap);
+            if (!nb) break;
+            buf = nb;
+            cap = newcap;
         }
     }
     buf[len] = '\0';
