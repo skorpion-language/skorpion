@@ -32,6 +32,9 @@ var TERMINAL_SK string
 //go:embed number.sk
 var NUMBER_SK string
 
+//go:embed network.sk
+var NETWORK_SK string
+
 var StdLib = map[string]string{
 	"std/io":       IO_SK,
 	"std/os":       OS_SK,
@@ -43,6 +46,7 @@ var StdLib = map[string]string{
 	"std/arrays":   ARRAYS_SK,
 	"std/terminal": TERMINAL_SK,
 	"std/number":   NUMBER_SK,
+	"std/network":  NETWORK_SK,
 }
 
 func GetModule(path string) (string, bool) {

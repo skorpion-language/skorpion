@@ -1067,12 +1067,81 @@ func (p *Pipeline) collectErrorFields(typeName string) map[string]string {
 // Try / throw
 // ============================================================================
 
+// errorTypeSimpleName — "net.ConnectionError" → "ConnectionError".
+// C-структуры ошибок объявляются простым именем (codegen.writeTypes),
+// поэтому квалификация не должна доезжать до IRLocal.Type и OpErrorCast.
+func errorTypeSimpleName(qualified string) string {
+	if qualified == "" {
+		return "Error"
+	}
+	if i := strings.LastIndex(qualified, "."); i >= 0 {
+		return qualified[i+1:]
+	}
+	return qualified
+}
+
+// replaceIRIdent — заменяет целые идентификаторы в операнде IR.
+// Операнд может быть списком ("a, b, c"), поэтому замена идёт по границам
+// идентификатора: "e" не задевает "err", "e2" или уже переименованное "e__L7".
+func replaceIRIdent(s, oldName, newName string) string {
+	if s == "" || oldName == "" || oldName == newName {
+		return s
+	}
+	if s == oldName {
+		return newName
+	}
+	var b strings.Builder
+	idx := 0
+	for {
+		k := strings.Index(s[idx:], oldName)
+		if k < 0 {
+			b.WriteString(s[idx:])
+			break
+		}
+		k += idx
+		end := k + len(oldName)
+		leftOK := k == 0 || !isIdentChar(s[k-1])
+		rightOK := end >= len(s) || !isIdentChar(s[end])
+		b.WriteString(s[idx:k])
+		if leftOK && rightOK {
+			b.WriteString(newName)
+		} else {
+			b.WriteString(oldName)
+		}
+		idx = end
+	}
+	return b.String()
+}
+
+// renameIRVarInRange — альфа-переименование переменной в диапазоне [from, to).
+// OpInlineC пропускаем: там произвольный C-текст, а не операнды IR.
+func renameIRVarInRange(fn *IRFunction, from, to int, oldName, newName string) {
+	if oldName == "" || oldName == newName {
+		return
+	}
+	if from < 0 {
+		from = 0
+	}
+	if to > len(fn.Instructions) {
+		to = len(fn.Instructions)
+	}
+	for i := from; i < to; i++ {
+		ins := &fn.Instructions[i]
+		if ins.Op == OpInlineC {
+			continue
+		}
+		ins.Result = replaceIRIdent(ins.Result, oldName, newName)
+		ins.Arg1 = replaceIRIdent(ins.Arg1, oldName, newName)
+		ins.Arg2 = replaceIRIdent(ins.Arg2, oldName, newName)
+		ins.Arg3 = replaceIRIdent(ins.Arg3, oldName, newName)
+	}
+}
+
 func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 	p.TryDepth++
 	defer func() { p.TryDepth-- }()
 
 	endLabel := p.newLabel()
-
 	catchLabels := make([]string, len(try.Catches))
 	nextCatchLabels := make([]string, len(try.Catches))
 	for i := range try.Catches {
@@ -1084,7 +1153,6 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: "try_frame", Name: frameVar})
 	errorVar := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: "error_ptr", Name: errorVar})
-
 	p.TryFrames = append(p.TryFrames, frameVar)
 
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
@@ -1092,22 +1160,18 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 		Result: frameVar,
 		Arg1:   catchLabels[0],
 	})
-
 	p.processBlock(try.Body, irFn)
-
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:   OpGoto,
 		Arg1: endLabel,
 	})
 
 	framePopped := false
-
 	for i, clause := range try.Catches {
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:     OpLabel,
 			Result: catchLabels[i],
 		})
-
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:   OpTryPop,
 			Arg1: frameVar,
@@ -1118,7 +1182,6 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 			}
 			framePopped = true
 		}
-
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:     OpTryGetError,
 			Result: errorVar,
@@ -1128,7 +1191,6 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 		if clause.TypeName != "" && clause.TypeName != "Error" {
 			typeCheckVar := p.newTemp()
 			irFn.Locals = append(irFn.Locals, IRLocal{Type: "bool", Name: typeCheckVar})
-
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op:         OpErrorMatch,
 				Result:     typeCheckVar,
@@ -1136,26 +1198,31 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 				Arg2:       p.fullErrorTypePath(clause.TypeName),
 				ReturnType: "bool",
 			})
-
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op:     OpIf,
 				Result: typeCheckVar,
 				Arg1:   catchLabels[i] + "_body",
 				Arg2:   nextCatchLabels[i],
 			})
-
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op:     OpLabel,
 				Result: catchLabels[i] + "_body",
 			})
 		}
 
+		// Имя catch-переменной блочное, а локалы IR — плоские.
+		// При коллизии (второй catch с тем же именем, параметр или локал
+		// с таким именем) даём переменной уникальное IR-имя и переписываем
+		// операнды в теле catch. Тип для резолва полей остаётся под
+		// исходным именем в VarTypes — он актуален, пока идёт это тело.
+		irName := clause.VarName
+		bodyStart := len(irFn.Instructions)
 		if clause.VarName != "" {
-			typeName := clause.TypeName
-			if typeName == "" {
-				typeName = "Error"
+			typeName := errorTypeSimpleName(clause.TypeName)
+			if _, taken := irFn.VarTypes[clause.VarName]; taken {
+				irName = clause.VarName + "__" + catchLabels[i]
 			}
-			irFn.Locals = append(irFn.Locals, IRLocal{Type: typeName + "*", Name: clause.VarName})
+			irFn.Locals = append(irFn.Locals, IRLocal{Type: typeName + "*", Name: irName})
 			if irFn.VarTypes != nil {
 				irFn.VarTypes[clause.VarName] = typeName
 			}
@@ -1169,11 +1236,14 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 
 		p.processBlock(clause.Body, irFn)
 
+		if irName != clause.VarName {
+			renameIRVarInRange(irFn, bodyStart, len(irFn.Instructions), clause.VarName, irName)
+		}
+
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:   OpErrorFree,
 			Arg1: errorVar,
 		})
-
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:   OpGoto,
 			Arg1: endLabel,
@@ -1187,7 +1257,9 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 		}
 	}
 
-	lastIsCatchAll := len(try.Catches) > 0 && (try.Catches[len(try.Catches)-1].TypeName == "" || try.Catches[len(try.Catches)-1].TypeName == "Error")
+	lastIsCatchAll := len(try.Catches) > 0 &&
+		(try.Catches[len(try.Catches)-1].TypeName == "" ||
+			try.Catches[len(try.Catches)-1].TypeName == "Error")
 	if !lastIsCatchAll {
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:     OpTryGetError,
@@ -1212,7 +1284,6 @@ func (p *Pipeline) processTry(try *front.TryStmt, irFn *IRFunction) {
 			Arg1: frameVar,
 		})
 	}
-
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
 		Op:     OpLabel,
 		Result: endLabel,
@@ -1284,36 +1355,30 @@ func (p *Pipeline) processErrorInstance(inst *front.ErrorInstance, irFn *IRFunct
 	return IRValue{Type: inst.TypeName, Var: result}
 }
 
+// fullErrorTypePath — каноническая строка __type: "Error.<родители>.<Имя>".
+//
+// Квалификация ("net.ConnectionError") — только способ обращения: имена типов
+// ошибок глобально уникальны, поэтому decl ищется по простому имени, а модульный
+// префикс в строку НЕ попадает. Иначе Sk-throw расходится с хардкодом в std
+// ("Error.JsonError.JsonParseError") и catch перестаёт совпадать.
 func (p *Pipeline) fullErrorTypePath(typeName string) string {
-	if typeName == "Error" {
+	if typeName == "" || typeName == "Error" {
 		return "Error"
 	}
 
-	modulePrefix := ""
 	simpleName := typeName
-	if idx := strings.Index(typeName, "."); idx >= 0 {
-		parts := strings.SplitN(typeName, ".", 2)
-		modulePrefix = parts[0]
-		simpleName = parts[1]
-		if idx2 := strings.LastIndex(simpleName, "."); idx2 >= 0 {
-			simpleName = simpleName[idx2+1:]
-		}
+	if idx := strings.LastIndex(simpleName, "."); idx >= 0 {
+		simpleName = simpleName[idx+1:]
 	}
 
 	var decl *front.ErrorDecl
 	for _, d := range p.Program.ErrorDecls {
 		if d.Name == simpleName {
-			if modulePrefix != "" && d.Module != modulePrefix {
-				continue
-			}
 			decl = d
 			break
 		}
 	}
 	if decl == nil {
-		if modulePrefix != "" {
-			return modulePrefix + ".Error." + simpleName
-		}
 		return "Error." + simpleName
 	}
 
@@ -1323,7 +1388,7 @@ func (p *Pipeline) fullErrorTypePath(typeName string) string {
 		path = append([]string{parent}, path...)
 		var parentDecl *front.ErrorDecl
 		for _, d := range p.Program.ErrorDecls {
-			if d.Name == parent && d.Module == decl.Module {
+			if d.Name == parent {
 				parentDecl = d
 				break
 			}
@@ -1333,12 +1398,7 @@ func (p *Pipeline) fullErrorTypePath(typeName string) string {
 		}
 		parent = parentDecl.Parent
 	}
-
-	chain := "Error." + strings.Join(path, ".")
-	if decl.Module != "" {
-		return decl.Module + "." + chain
-	}
-	return chain
+	return "Error." + strings.Join(path, ".")
 }
 
 func (p *Pipeline) processThrow(throw *front.ThrowStmt, irFn *IRFunction) {
@@ -2886,12 +2946,6 @@ func isUnderscoreIdent(node front.Node) bool {
 func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 	targetFunc := p.resolveFunction(call.Name, call.Receiver)
 
-	simpleName := call.Name
-	if strings.Contains(simpleName, ".") {
-		parts := strings.Split(simpleName, ".")
-		simpleName = parts[len(parts)-1]
-	}
-
 	if targetFunc != nil && targetFunc.IsAsync {
 		argsStr := p.collectAsyncArgs(call.Args, targetFunc.Params, irFn)
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
@@ -2905,7 +2959,6 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 	}
 
 	args := []string{}
-
 	if targetFunc != nil {
 		argIndex := 0
 		for _, param := range targetFunc.Params {
@@ -2936,7 +2989,6 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 				args = append(args, variadicArr)
 				break
 			}
-
 			var argExpr front.Node
 			if argIndex < len(call.Args) {
 				argExpr = call.Args[argIndex]
@@ -2961,16 +3013,31 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 			args = append(args, p.processExpression(arg, irFn).Var)
 		}
 	}
-
 	argsStr := strings.Join(args, ", ")
 
+	// Вызов в statement-позиции: результат никому не присваивается.
+	// Если функция возвращает heap-значение, им обязан кто-то владеть,
+	// иначе буфер теряется навсегда. Материализуем временную переменную —
+	// GC освободит её сразу после вызова (он же последнее использование).
+	result := ""
+	returnType := ""
+	if targetFunc != nil {
+		returnType = targetFunc.ReturnType
+		if isSkHeapType(returnType) {
+			result = p.newTemp()
+			irFn.Locals = append(irFn.Locals, IRLocal{Type: returnType, Name: result})
+		}
+	}
+
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
-		Op:     OpCall,
-		Arg1:   p.callCName(targetFunc, call.Name),
-		Arg2:   argsStr,
-		Line:   call.GetLine(),
-		Column: call.GetColumn(),
-		File:   irFn.File,
+		Op:         OpCall,
+		Result:     result,
+		Arg1:       p.callCName(targetFunc, call.Name),
+		Arg2:       argsStr,
+		ReturnType: returnType,
+		Line:       call.GetLine(),
+		Column:     call.GetColumn(),
+		File:       irFn.File,
 	})
 }
 

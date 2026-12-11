@@ -715,25 +715,32 @@ func (sa *SemanticAnalyzer) analyzeFieldAccess(fa *front.FieldAccess) front.Node
 	return fa
 }
 
+// errorTypeName — простое имя типа ошибки: "net.ConnectionError" → "ConnectionError".
+// Типы ошибок живут в глобальном пространстве имён (registerErrorDecl уникален по
+// имени, appendUniqueErrors дедуплицирует по Name), поэтому квалификация модулем —
+// только синтаксис обращения и не должна попадать в тип символа.
+func errorTypeName(qualified string) string {
+	if qualified == "" {
+		return "Error"
+	}
+	if idx := strings.LastIndex(qualified, "."); idx >= 0 {
+		return qualified[idx+1:]
+	}
+	return qualified
+}
+
 func (sa *SemanticAnalyzer) analyzeTry(try *front.TryStmt) front.Node {
 	sa.analyzeBlock(try.Body, false)
 	for _, clause := range try.Catches {
-		if clause.TypeName != "" && clause.TypeName != "Error" {
-			simpleName := clause.TypeName
-			if idx := strings.LastIndex(simpleName, "."); idx >= 0 {
-				simpleName = simpleName[idx+1:]
-			}
-			if _, ok := sa.ErrorTypes[simpleName]; !ok {
+		typeName := errorTypeName(clause.TypeName)
+		if typeName != "Error" {
+			if _, ok := sa.ErrorTypes[typeName]; !ok {
 				sa.addError("1560",
 					fmt.Sprintf("Unknown error type '%s' in catch", clause.TypeName),
 					clause.GetLine(), clause.GetColumn(), sa.CurrentFile)
 			}
 		}
 		if clause.VarName != "" {
-			typeName := clause.TypeName
-			if typeName == "" {
-				typeName = "Error"
-			}
 			sa.CurrentScope.Define(clause.VarName, SYM_VARIABLE, typeName, false)
 		}
 		if clause.Body != nil {

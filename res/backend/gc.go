@@ -68,8 +68,149 @@ func (gc *GCAnalyzer) analyzeFunction(fn *IRFunction) {
 
 	cfg := gc.buildCFG(fn)
 	lifetimes := gc.analyzeLifetimes(fn, cfg, refVars)
+
+	// Заимствованные виды (dict_get / array_get) продлевают жизнь владельца.
+	borrows := gc.collectBorrows(fn)
+	gc.extendBorrowedLifetimes(fn, cfg, lifetimes, borrows)
+
 	cycles := gc.detectCycles(fn, refVars)
-	gc.insertFrees(fn, cfg, lifetimes, cycles, refVars, owners, allocated)
+	gc.insertFrees(fn, cfg, lifetimes, cycles, refVars, owners, allocated, borrows)
+}
+
+// ============================================================================
+// Заимствование (borrow)
+//
+// OpDictGet и OpArrayGet не копируют payload: результат указывает внутрь
+// словаря/массива. Такой результат — не владелец, но он продлевает жизнь
+// владельца до своего последнего использования.
+// ============================================================================
+
+// collectBorrows — borrower -> владелец (прямая связь).
+func (gc *GCAnalyzer) collectBorrows(fn *IRFunction) map[string]string {
+	borrows := make(map[string]string)
+
+	for _, ins := range fn.Instructions {
+		if ins.Result == "" || ins.Arg1 == "" || ins.Result == ins.Arg1 {
+			continue
+		}
+		switch ins.Op {
+		case OpDictGet:
+			borrows[ins.Result] = ins.Arg1
+		case OpArrayGet:
+			// string_utf8 — sk_string_char_at выделяет новую строку, это владение.
+			if ins.Metadata == "string_utf8" {
+				continue
+			}
+			if gc.isHeapType(ins.ReturnType) {
+				borrows[ins.Result] = ins.Arg1
+			}
+		}
+	}
+
+	// any x = d.key — x тоже вид на d. OpCopy сюда не попадает: это deep copy.
+	for changed := true; changed; {
+		changed = false
+		for _, ins := range fn.Instructions {
+			if ins.Op != OpAssign {
+				continue
+			}
+			if ins.Result == "" || ins.Arg1 == "" || ins.Result == ins.Arg1 {
+				continue
+			}
+			if _, exists := borrows[ins.Result]; exists {
+				continue
+			}
+			if owner, ok := borrows[ins.Arg1]; ok {
+				borrows[ins.Result] = owner
+				changed = true
+			}
+		}
+	}
+	return borrows
+}
+
+// borrowRoot — корневой владелец по цепочке заимствований.
+func (gc *GCAnalyzer) borrowRoot(borrows map[string]string, v string) string {
+	seen := make(map[string]bool)
+	for {
+		owner, ok := borrows[v]
+		if !ok || owner == v || seen[owner] {
+			return v
+		}
+		seen[v] = true
+		v = owner
+	}
+}
+
+// borrowerLiveAfter — читается ли после инструкции after хоть один вид на owner.
+func (gc *GCAnalyzer) borrowerLiveAfter(fn *IRFunction, after int, owner string, borrows map[string]string) bool {
+	for borrower := range borrows {
+		if gc.borrowRoot(borrows, borrower) != owner {
+			continue
+		}
+		if gc.hasLaterRead(fn, after, borrower) {
+			return true
+		}
+	}
+	return false
+}
+
+// extendBorrowedLifetimes — сдвигает LastInst владельца до последнего
+// использования любого его вида и пересчитывает флаги loop/branch.
+func (gc *GCAnalyzer) extendBorrowedLifetimes(
+	fn *IRFunction,
+	cfg *CFG,
+	lifetimes map[string]*Lifetime,
+	borrows map[string]string,
+) {
+	if len(borrows) == 0 {
+		return
+	}
+
+	lastUse := make(map[string]int, len(borrows))
+	for name := range borrows {
+		lastUse[name] = -1
+	}
+	returned := make(map[string]bool)
+
+	for i := range fn.Instructions {
+		ins := &fn.Instructions[i]
+		for name := range lastUse {
+			if i > lastUse[name] && gc.usesVariable(ins, name) {
+				lastUse[name] = i
+			}
+		}
+		if ins.Op == OpRet && ins.Arg1 != "" {
+			returned[ins.Arg1] = true
+		}
+	}
+
+	for borrower, last := range lastUse {
+		owner := gc.borrowRoot(borrows, borrower)
+		if owner == borrower {
+			continue
+		}
+		lt, ok := lifetimes[owner]
+		if !ok {
+			continue
+		}
+		if last > lt.LastInst {
+			lt.LastInst = last
+			lt.LastBlock = gc.findBlockForInst(cfg, last)
+		}
+		// Возврат заимствованного вида наружу: владельца освободить нельзя.
+		if returned[borrower] {
+			lt.Returned = true
+		}
+	}
+
+	for _, lt := range lifetimes {
+		if lt.LastBlock < 0 || lt.LastBlock >= len(cfg.Blocks) {
+			continue
+		}
+		lt.InLoop = gc.isInLoop(cfg, lt.LastBlock)
+		lt.InBranch = len(cfg.Blocks[lt.LastBlock].Predecessors) > 1
+	}
 }
 
 // ============================================================================
@@ -665,7 +806,7 @@ func (gc *GCAnalyzer) detectCycles(fn *IRFunction, vars []string) []*Cycle {
 // 6. Вставка free
 // ============================================================================
 
-func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string]*Lifetime, cycles []*Cycle, vars []string, owners, allocated map[string]bool) {
+func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string]*Lifetime, cycles []*Cycle, vars []string, owners, allocated map[string]bool, borrows map[string]string) {
 	cyclicVars := make(map[string]bool)
 	for _, c := range cycles {
 		for _, v := range c.Vars {
@@ -675,7 +816,7 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 
 	insertions := []gcInsertion{}
 
-	// 1) Освобождение по концу времени жизни.
+	// 1) Освобождение по концу времени жизни (уже продлённого через borrows).
 	for _, v := range vars {
 		lt := lifetimes[v]
 		if lt.LastInst < 0 || lt.Returned {
@@ -708,10 +849,9 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 		insertions = append(insertions, gcInsertion{afterInst: lt.LastInst, varName: v})
 	}
 
-	// 2) ЛЮБОЕ переопределение владеющей переменной: освобождаем СТАРОЕ
-	//    значение прямо перед ним (не только OpAssign/OpConstNull, но и
-	//    OpWrapAny, OpArrayGet, OpCall и т.д.). Локалы инициализированы
-	//    нулями, поэтому перед первым определением это безопасный no-op.
+	// 2) Переопределение владеющей переменной: освобождаем СТАРОЕ значение
+	//    прямо перед ним. Но если заимствованный вид на него ещё читается
+	//    ниже — освобождать нельзя (use-after-free), пропускаем.
 	for i, ins := range fn.Instructions {
 		v := ins.Result
 		if v == "" || i == 0 || !owners[v] {
@@ -720,8 +860,10 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 		if !gc.isHeapType(gc.findVarSkType(fn, v)) {
 			continue
 		}
-		// инструкция не должна читать сама себя
 		if gc.containsToken(ins.Arg1, v) || gc.containsToken(ins.Arg2, v) || gc.containsToken(ins.Arg3, v) {
+			continue
+		}
+		if gc.borrowerLiveAfter(fn, i, v, borrows) {
 			continue
 		}
 		insertions = append(insertions, gcInsertion{afterInst: i - 1, varName: v, force: true})

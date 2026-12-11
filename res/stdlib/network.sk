@@ -1,0 +1,1158 @@
+/* ------------------------------------
+                std/network
+    ---------------------------------
+      SPDX-License-Identifier: MIT
+      Copyrights (c) 2026 iamtowvee
+  ------------------------------------- */
+
+/* === Errors === */
+
+new NetworkError{} inherit Error
+new SocketError{} inherit NetworkError
+new ConnectionError{} inherit NetworkError
+new AddressError{} inherit NetworkError
+new TimeoutError{} inherit NetworkError
+new TransferError{} inherit NetworkError
+new ProtocolError{} inherit NetworkError
+new NullArgumentError{} inherit NetworkError
+
+includeC ~~~
+#ifndef __SK__NET_C_INCLUDED
+#define __SK__NET_C_INCLUDED
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET sk_sock_t;
+#define SK_BAD_SOCK INVALID_SOCKET
+#define SK_CLOSE_SOCK(s) closesocket(s)
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+typedef int sk_sock_t;
+#define SK_BAD_SOCK (-1)
+#define SK_CLOSE_SOCK(s) close(s)
+#endif
+
+#define SK_NET_E_SOCK  "Error.NetworkError.SocketError"
+#define SK_NET_E_CONN  "Error.NetworkError.ConnectionError"
+#define SK_NET_E_ADDR  "Error.NetworkError.AddressError"
+#define SK_NET_E_TIME  "Error.NetworkError.TimeoutError"
+#define SK_NET_E_XFER  "Error.NetworkError.TransferError"
+#define SK_NET_E_PROTO "Error.NetworkError.ProtocolError"
+#define SK_NET_E_NULL  "Error.NetworkError.NullArgumentError"
+
+// Layout идентичен SkError и всем new ...Error{} — sk_throw/sk_error_free совместимы.
+typedef struct {
+    const char* __type;
+    sk_string msg;
+} __sk__net_error;
+
+static int __sk__net_errno(void) {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static void __sk__net_throw(const char* type, const char* msg,
+                            const char* file, int line, int col) {
+    __sk__net_error* err = malloc(sizeof(__sk__net_error));
+    err->__type = type;
+    err->msg = sk_string_new(msg);
+    sk_throw(err, file, line, col);
+}
+
+static void __sk__net_throw_at(const char* type, const char* what, int code,
+                               const char* file, int line, int col) {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s (code %d)", what, code);
+    __sk__net_throw(type, buf, file, line, col);
+}
+
+static void __sk__net_throw_code(const char* type, const char* what,
+                                 const char* file, int line, int col) {
+    __sk__net_throw_at(type, what, __sk__net_errno(), file, line, col);
+}
+
+static int __sk__net_ready = 0;
+
+static void __sk__net_init(const char* file, int line, int col) {
+    if (__sk__net_ready) return;
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        __sk__net_throw(SK_NET_E_SOCK, "WSAStartup failed.", file, line, col);
+    }
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    __sk__net_ready = 1;
+}
+
+static int __sk__net_is_timeout(int e) {
+#ifdef _WIN32
+    return e == WSAETIMEDOUT || e == WSAEWOULDBLOCK;
+#else
+    return e == EAGAIN || e == EWOULDBLOCK || e == ETIMEDOUT;
+#endif
+}
+
+static int __sk__net_is_intr(int e) {
+#ifdef _WIN32
+    return e == WSAEINTR;
+#else
+    return e == EINTR;
+#endif
+}
+
+static int __sk__net_is_pending(int e) {
+#ifdef _WIN32
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+#else
+    return e == EINPROGRESS || e == EAGAIN;
+#endif
+}
+
+static void __sk__net_blocking(sk_sock_t s, int blocking) {
+#ifdef _WIN32
+    u_long mode = blocking ? 0 : 1;
+    ioctlsocket(s, FIONBIO, &mode);
+#else
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return;
+    if (blocking) flags &= ~O_NONBLOCK;
+    else flags |= O_NONBLOCK;
+    fcntl(s, F_SETFL, flags);
+#endif
+}
+
+static int __sk__net_getaddr(const char* host, int port, int socktype, int passive,
+                             struct addrinfo** out) {
+    char service[16];
+    snprintf(service, sizeof(service), "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = socktype;
+    hints.ai_flags = passive ? AI_PASSIVE : 0;
+    if (host != NULL && host[0] == '\0') host = NULL;
+    if (host == NULL && !passive) host = "127.0.0.1";
+    return getaddrinfo(host, service, &hints, out);
+}
+
+/* ===Growing buffer=== */
+
+typedef struct {
+    char* buf;
+    size_t len;
+    size_t cap;
+    int oom;
+} __sk__net_buf;
+
+static int __sk__net_buf_init(__sk__net_buf* b, size_t cap) {
+    b->len = 0;
+    b->cap = cap;
+    b->oom = 0;
+    b->buf = malloc(cap);
+    if (!b->buf) { b->oom = 1; b->cap = 0; return 0; }
+    b->buf[0] = '\0';
+    return 1;
+}
+
+static void __sk__net_buf_add(__sk__net_buf* b, const char* s, size_t n) {
+    if (b->oom) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 256;
+        while (b->len + n + 1 > nc) nc *= 2;
+        char* nb = realloc(b->buf, nc);
+        if (!nb) { b->oom = 1; return; }
+        b->buf = nb;
+        b->cap = nc;
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+}
+
+static void __sk__net_buf_str(__sk__net_buf* b, const char* s) {
+    __sk__net_buf_add(b, s, strlen(s));
+}
+
+/* ===Sockets=== */
+
+static sk_sock_t __sk__net_open(int family, int type,
+                                const char* file, int line, int col) {
+    __sk__net_init(file, line, col);
+    sk_sock_t s = socket(family, type, 0);
+    if (s == SK_BAD_SOCK) {
+        __sk__net_throw_code(SK_NET_E_SOCK, "Cannot create socket.", file, line, col);
+    }
+    return s;
+}
+
+// Перебирает адреса, на каждый — свежий сокет (после неудачного connect
+// состояние сокета не определено). Не бросает: код ошибки в *out_err.
+static sk_sock_t __sk__net_dial(const char* host, int port, int timeout_ms, int* out_err) {
+    struct addrinfo* list = NULL;
+    *out_err = 0;
+    if (__sk__net_getaddr(host, port, SOCK_STREAM, 0, &list) != 0 || list == NULL) {
+        if (list) freeaddrinfo(list);
+        *out_err = -1;
+        return SK_BAD_SOCK;
+    }
+    sk_sock_t s = SK_BAD_SOCK;
+    for (struct addrinfo* ai = list; ai != NULL; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == SK_BAD_SOCK) { *out_err = __sk__net_errno(); continue; }
+
+        if (timeout_ms > 0) __sk__net_blocking(s, 0);
+        int ok = (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0);
+        if (!ok) {
+            int e = __sk__net_errno();
+            *out_err = e;
+            if (timeout_ms > 0 && __sk__net_is_pending(e)) {
+                fd_set wset;
+                FD_ZERO(&wset);
+                FD_SET(s, &wset);
+                struct timeval tv;
+                tv.tv_sec = timeout_ms / 1000;
+                tv.tv_usec = (timeout_ms % 1000) * 1000;
+                if (select((int)s + 1, NULL, &wset, NULL, &tv) > 0) {
+                    int soerr = 0;
+                    socklen_t elen = (socklen_t)sizeof(soerr);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soerr, &elen) == 0 && soerr == 0) {
+                        ok = 1;
+                        *out_err = 0;
+                    } else if (soerr != 0) {
+                        *out_err = soerr;
+                    }
+                }
+            }
+        }
+        if (timeout_ms > 0) __sk__net_blocking(s, 1);
+        if (ok) break;
+        SK_CLOSE_SOCK(s);
+        s = SK_BAD_SOCK;
+    }
+    freeaddrinfo(list);
+    return s;
+}
+
+static void __sk__net_bind(sk_sock_t s, const char* host, int port,
+                           const char* file, int line, int col) {
+    struct addrinfo* list = NULL;
+    if (__sk__net_getaddr(host, port, SOCK_STREAM, 1, &list) != 0 || list == NULL) {
+        if (list) freeaddrinfo(list);
+        __sk__net_throw(SK_NET_E_ADDR, "Cannot resolve bind address.", file, line, col);
+    }
+    int ok = 0, last = 0;
+    for (struct addrinfo* ai = list; ai != NULL; ai = ai->ai_next) {
+        if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) { ok = 1; break; }
+        last = __sk__net_errno();
+    }
+    freeaddrinfo(list);
+    if (!ok) __sk__net_throw_at(SK_NET_E_SOCK, "Cannot bind socket.", last, file, line, col);
+}
+
+static void __sk__net_timeout(sk_sock_t s, int ms, const char* file, int line, int col) {
+    if (ms < 0) ms = 0;
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    int rc = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    if (rc == 0) rc = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    int rc = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (rc == 0) rc = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    if (rc != 0) __sk__net_throw_code(SK_NET_E_SOCK, "Cannot set timeout.", file, line, col);
+}
+
+static int __sk__net_send_all(sk_sock_t s, const char* data, size_t len,
+                              const char* file, int line, int col) {
+    size_t off = 0;
+    while (off < len) {
+        int n = (int)send(s, data + off, (int)(len - off), 0);
+        if (n < 0) {
+            int e = __sk__net_errno();
+            if (__sk__net_is_intr(e)) continue;
+            if (__sk__net_is_timeout(e))
+                __sk__net_throw_at(SK_NET_E_TIME, "Send timed out.", e, file, line, col);
+            __sk__net_throw_at(SK_NET_E_XFER, "Send failed.", e, file, line, col);
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    return (int)off;
+}
+
+static char* __sk__net_recv(sk_sock_t s, int max, int* out_len,
+                            const char* file, int line, int col) {
+    if (max <= 0) max = 4096;
+    char* buf = malloc((size_t)max + 1);
+    if (!buf) __sk__net_throw(SK_NET_E_XFER, "Out of memory.", file, line, col);
+    int n;
+    for (;;) {
+        n = (int)recv(s, buf, max, 0);
+        if (n < 0 && __sk__net_is_intr(__sk__net_errno())) continue;
+        break;
+    }
+    if (n < 0) {
+        int e = __sk__net_errno();
+        free(buf);
+        if (__sk__net_is_timeout(e))
+            __sk__net_throw_at(SK_NET_E_TIME, "Receive timed out.", e, file, line, col);
+        __sk__net_throw_at(SK_NET_E_XFER, "Receive failed.", e, file, line, col);
+    }
+    buf[n] = '\0';
+    *out_len = n;
+    return buf;
+}
+
+static char* __sk__net_recv_all(sk_sock_t s, size_t* out_len,
+                                const char* file, int line, int col) {
+    size_t cap = 8192, len = 0;
+    char* buf = malloc(cap);
+    if (!buf) __sk__net_throw(SK_NET_E_XFER, "Out of memory.", file, line, col);
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            size_t nc = cap * 2;
+            char* nb = realloc(buf, nc);
+            if (!nb) {
+                free(buf);
+                __sk__net_throw(SK_NET_E_XFER, "Out of memory.", file, line, col);
+            }
+            buf = nb;
+            cap = nc;
+        }
+        int n = (int)recv(s, buf + len, 4096, 0);
+        if (n < 0) {
+            int e = __sk__net_errno();
+            if (__sk__net_is_intr(e)) continue;
+            free(buf);
+            if (__sk__net_is_timeout(e))
+                __sk__net_throw_at(SK_NET_E_TIME, "Receive timed out.", e, file, line, col);
+            __sk__net_throw_at(SK_NET_E_XFER, "Receive failed.", e, file, line, col);
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+static char* __sk__net_recv_line(sk_sock_t s, int max, size_t* out_len,
+                                 const char* file, int line, int col) {
+    if (max <= 0) max = 65536;
+    size_t cap = 256, len = 0;
+    char* buf = malloc(cap);
+    if (!buf) __sk__net_throw(SK_NET_E_XFER, "Out of memory.", file, line, col);
+    for (;;) {
+        char ch;
+        int n = (int)recv(s, &ch, 1, 0);
+        if (n < 0) {
+            int e = __sk__net_errno();
+            if (__sk__net_is_intr(e)) continue;
+            free(buf);
+            if (__sk__net_is_timeout(e))
+                __sk__net_throw_at(SK_NET_E_TIME, "Receive timed out.", e, file, line, col);
+            __sk__net_throw_at(SK_NET_E_XFER, "Receive failed.", e, file, line, col);
+        }
+        if (n == 0) break;
+        if (len + 2 > cap) {
+            size_t nc = cap * 2;
+            char* nb = realloc(buf, nc);
+            if (!nb) {
+                free(buf);
+                __sk__net_throw(SK_NET_E_XFER, "Out of memory.", file, line, col);
+            }
+            buf = nb;
+            cap = nc;
+        }
+        buf[len++] = ch;
+        if (ch == '\n') break;
+        if ((int)len >= max) break;
+    }
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+static void __sk__net_addr_of(sk_sock_t s, int peer, char* host, size_t hostlen, int* port,
+                              const char* file, int line, int col) {
+    struct sockaddr_storage ss;
+    socklen_t slen = (socklen_t)sizeof(ss);
+    int rc = peer ? getpeername(s, (struct sockaddr*)&ss, &slen)
+                  : getsockname(s, (struct sockaddr*)&ss, &slen);
+    if (rc != 0) {
+        __sk__net_throw_code(SK_NET_E_CONN, "Cannot get socket address.", file, line, col);
+    }
+    host[0] = '\0';
+    *port = 0;
+    if (ss.ss_family == AF_INET) {
+        struct sockaddr_in* a = (struct sockaddr_in*)&ss;
+        inet_ntop(AF_INET, &a->sin_addr, host, hostlen);
+        *port = ntohs(a->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6* a = (struct sockaddr_in6*)&ss;
+        inet_ntop(AF_INET6, &a->sin6_addr, host, hostlen);
+        *port = ntohs(a->sin6_port);
+    }
+}
+
+static void __sk__net_ntop(struct sockaddr* sa, char* out, size_t outlen) {
+    out[0] = '\0';
+    if (sa->sa_family == AF_INET) {
+        inet_ntop(AF_INET, &((struct sockaddr_in*)sa)->sin_addr, out, outlen);
+    } else if (sa->sa_family == AF_INET6) {
+        inet_ntop(AF_INET6, &((struct sockaddr_in6*)sa)->sin6_addr, out, outlen);
+    }
+}
+
+/* ===HTTP=== */
+
+// Разбирает http://[user@]host[:port][/path]. https не поддерживается.
+static int __sk__net_parse_url(const char* url, char** out_host, int* out_port, char** out_path) {
+    const char* p = strstr(url, "://");
+    if (!p) return 0;
+    if ((size_t)(p - url) != 4 || strncmp(url, "http", 4) != 0) return 0;
+    p += 3;
+
+    const char* end = p;
+    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+    if (end == p) return 0;
+
+    const char* hs = p;
+    size_t hlen;
+    const char* colon = NULL;
+    if (*p == '[') {
+        const char* rb = strchr(p, ']');
+        if (!rb || rb >= end) return 0;
+        hs = p + 1;
+        hlen = (size_t)(rb - hs);
+        if (rb + 1 < end && *(rb + 1) == ':') colon = rb + 1;
+    } else {
+        colon = (const char*)memchr(p, ':', (size_t)(end - p));
+        hlen = colon ? (size_t)(colon - p) : (size_t)(end - p);
+    }
+    if (hlen == 0) return 0;
+
+    int port = 80;
+    if (colon) {
+        port = atoi(colon + 1);
+        if (port <= 0 || port > 65535) return 0;
+    }
+
+    const char* frag = strchr(end, '#');
+    size_t plen = frag ? (size_t)(frag - end) : strlen(end);
+    int needslash = (plen == 0 || end[0] == '?');
+
+    char* h = malloc(hlen + 1);
+    char* path = malloc(plen + 2);
+    if (!h || !path) { free(h); free(path); return 0; }
+    memcpy(h, hs, hlen);
+    h[hlen] = '\0';
+    if (needslash) {
+        path[0] = '/';
+        memcpy(path + 1, end, plen);
+        path[plen + 1] = '\0';
+    } else {
+        memcpy(path, end, plen);
+        path[plen] = '\0';
+    }
+    *out_host = h;
+    *out_port = port;
+    *out_path = path;
+    return 1;
+}
+
+static char* __sk__net_dechunk(const char* src, size_t len, size_t* outlen) {
+    size_t cap = len + 1, out = 0, pos = 0;
+    char* buf = malloc(cap);
+    if (!buf) return NULL;
+    for (;;) {
+        size_t ls = pos;
+        while (pos < len && src[pos] != '\n') pos++;
+        if (pos >= len) { free(buf); return NULL; }
+        size_t ll = pos - ls;
+        if (ll > 0 && src[ls + ll - 1] == '\r') ll--;
+        char line[64];
+        if (ll >= sizeof(line)) { free(buf); return NULL; }
+        memcpy(line, src + ls, ll);
+        line[ll] = '\0';
+        char* semi = strchr(line, ';');
+        if (semi) *semi = '\0';
+        unsigned long n = strtoul(line, NULL, 16);
+        pos++;
+        if (n == 0) break;
+        if (pos + n > len) { free(buf); return NULL; }
+        if (out + n + 1 > cap) {
+            size_t nc = cap;
+            while (out + n + 1 > nc) nc *= 2;
+            char* nb = realloc(buf, nc);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb;
+            cap = nc;
+        }
+        memcpy(buf + out, src + pos, n);
+        out += n;
+        pos += n;
+        if (pos < len && src[pos] == '\r') pos++;
+        if (pos < len && src[pos] == '\n') pos++;
+    }
+    buf[out] = '\0';
+    *outlen = out;
+    return buf;
+}
+
+// Единая точка выхода: всё освобождается до sk_throw (longjmp не разматывает malloc).
+static sk_dict* __sk__net_http(const char* method, const char* url,
+                               const char* body, size_t bodylen,
+                               sk_dict* extra, int timeout_ms,
+                               const char* file, int line, int col) {
+    char* host = NULL;
+    char* path = NULL;
+    char* resp = NULL;
+    char* outbody = NULL;
+    sk_dict* hdr = NULL;
+    sk_dict* result = NULL;
+    sk_sock_t s = SK_BAD_SOCK;
+    __sk__net_buf req;
+    req.buf = NULL; req.len = 0; req.cap = 0; req.oom = 0;
+    int port = 80;
+    size_t resplen = 0;
+    const char* etype = NULL;
+    const char* emsg = NULL;
+    int ecode = 0;
+
+    __sk__net_init(file, line, col);
+
+    if (!__sk__net_parse_url(url, &host, &port, &path)) {
+        etype = SK_NET_E_PROTO;
+        emsg = "Malformed URL, or unsupported scheme (only http://).";
+        goto cleanup;
+    }
+
+    s = __sk__net_dial(host, port, timeout_ms, &ecode);
+    if (s == SK_BAD_SOCK) {
+        etype = (ecode == -1) ? SK_NET_E_ADDR : SK_NET_E_CONN;
+        emsg = (ecode == -1) ? "Cannot resolve host." : "Cannot connect to host.";
+        if (ecode == -1) ecode = 0;
+        goto cleanup;
+    }
+    if (timeout_ms > 0) __sk__net_timeout(s, timeout_ms, file, line, col);
+
+    if (!__sk__net_buf_init(&req, 1024)) {
+        etype = SK_NET_E_XFER; emsg = "Out of memory."; goto cleanup;
+    }
+    __sk__net_buf_str(&req, method);
+    __sk__net_buf_str(&req, " ");
+    __sk__net_buf_str(&req, path);
+    __sk__net_buf_str(&req, " HTTP/1.1\r\nHost: ");
+    __sk__net_buf_str(&req, host);
+    if (port != 80) {
+        char pb[16];
+        snprintf(pb, sizeof(pb), ":%d", port);
+        __sk__net_buf_str(&req, pb);
+    }
+    __sk__net_buf_str(&req, "\r\nUser-Agent: Skorpion-network/1.0\r\nAccept: */*\r\nConnection: close\r\n");
+    if (body != NULL && bodylen > 0) {
+        char cl[64];
+        snprintf(cl, sizeof(cl), "Content-Length: %lu\r\n", (unsigned long)bodylen);
+        __sk__net_buf_str(&req, cl);
+    }
+    if (extra != NULL && extra->capacity > 0) {
+        for (int i = 0; i < extra->capacity; i++) {
+            if (extra->entries[i].key == NULL) continue;
+            sk_string v = any_to_string(extra->entries[i].value);
+            __sk__net_buf_str(&req, extra->entries[i].key);
+            __sk__net_buf_str(&req, ": ");
+            if (!v.__is_null && v.value) __sk__net_buf_str(&req, v.value);
+            __sk__net_buf_str(&req, "\r\n");
+            free(v.value);
+        }
+    }
+    __sk__net_buf_str(&req, "\r\n");
+    if (body != NULL && bodylen > 0) __sk__net_buf_add(&req, body, bodylen);
+    if (req.oom) {
+        etype = SK_NET_E_XFER; emsg = "Out of memory."; goto cleanup;
+    }
+
+    __sk__net_send_all(s, req.buf, req.len, file, line, col);
+    resp = __sk__net_recv_all(s, &resplen, file, line, col);
+
+    size_t seplen = 4;
+    char* sep = strstr(resp, "\r\n\r\n");
+    if (!sep) { sep = strstr(resp, "\n\n"); seplen = 2; }
+    if (!sep) {
+        etype = SK_NET_E_PROTO; emsg = "Malformed HTTP response."; goto cleanup;
+    }
+    size_t headlen = (size_t)(sep - resp);
+
+    int status = 0;
+    if (headlen > 5 && strncmp(resp, "HTTP/", 5) == 0) {
+        const char* sp = (const char*)memchr(resp, ' ', headlen);
+        if (sp) status = atoi(sp + 1);
+    }
+    if (status == 0) {
+        etype = SK_NET_E_PROTO; emsg = "Malformed HTTP status line."; goto cleanup;
+    }
+
+    hdr = sk_dict_new();
+    size_t pos = 0;
+    while (pos < headlen && resp[pos] != '\n') pos++;
+    if (pos < headlen) pos++;
+    while (pos < headlen) {
+        size_t eol = pos;
+        while (eol < headlen && resp[eol] != '\n') eol++;
+        size_t ll = eol - pos;
+        if (ll > 0 && resp[pos + ll - 1] == '\r') ll--;
+        if (ll == 0) { pos = eol + 1; continue; }
+        const char* colon = (const char*)memchr(resp + pos, ':', ll);
+        if (colon) {
+            size_t klen = (size_t)(colon - (resp + pos));
+            char* key = malloc(klen + 1);
+            char* val = NULL;
+            if (key) {
+                for (size_t i = 0; i < klen; i++)
+                    key[i] = (char)tolower((unsigned char)resp[pos + i]);
+                key[klen] = '\0';
+                const char* vs = colon + 1;
+                size_t vlen = ll - klen - 1;
+                while (vlen > 0 && (*vs == ' ' || *vs == '\t')) { vs++; vlen--; }
+                while (vlen > 0 && (vs[vlen - 1] == ' ' || vs[vlen - 1] == '\t')) vlen--;
+                val = malloc(vlen + 1);
+                if (val) {
+                    memcpy(val, vs, vlen);
+                    val[vlen] = '\0';
+                    sk_dict_set(hdr, SK_LITERAL(key), any_string_take(sk_string_new_take(val)));
+                    val = NULL;
+                }
+                free(key);
+                free(val);
+            }
+        }
+        pos = eol + 1;
+    }
+
+    size_t bodyoff = headlen + seplen;
+    if (bodyoff > resplen) bodyoff = resplen;
+
+    sk_any te = sk_dict_get(hdr, SK_LITERAL("transfer-encoding"));
+    int chunked = (te.type == 1 && te.data.s && strstr(te.data.s, "chunked") != NULL);
+
+    size_t outlen = 0;
+    if (chunked) {
+        outbody = __sk__net_dechunk(resp + bodyoff, resplen - bodyoff, &outlen);
+        if (!outbody) {
+            etype = SK_NET_E_PROTO; emsg = "Malformed chunked body."; goto cleanup;
+        }
+    } else {
+        outlen = resplen - bodyoff;
+        outbody = malloc(outlen + 1);
+        if (!outbody) {
+            etype = SK_NET_E_XFER; emsg = "Out of memory."; goto cleanup;
+        }
+        memcpy(outbody, resp + bodyoff, outlen);
+        outbody[outlen] = '\0';
+    }
+
+    result = sk_dict_new();
+    sk_dict_set(result, SK_LITERAL("status"), any_int(sk_int_new(status)));
+    sk_dict_set(result, SK_LITERAL("body"), any_string_take(sk_string_new_take(outbody)));
+    sk_dict_set(result, SK_LITERAL("headers"), any_dict(sk_dict_ref_new(hdr)));
+    outbody = NULL;
+    hdr = NULL;
+
+cleanup:
+    if (s != SK_BAD_SOCK) SK_CLOSE_SOCK(s);
+    free(host);
+    free(path);
+    free(req.buf);
+    free(resp);
+    free(outbody);
+    if (hdr) sk_dict_deep_free(hdr);
+    if (emsg) {
+        if (result) sk_dict_deep_free(result);
+        if (ecode) __sk__net_throw_at(etype, emsg, ecode, file, line, col);
+        __sk__net_throw(etype, emsg, file, line, col);
+    }
+    return result;
+}
+
+#endif
+~~~
+
+/* ============================
+   Sockets
+   ============================ */
+
+int tcp() {
+  includeC ~~~
+    return sk_int_new((int)__sk__net_open(AF_INET, SOCK_STREAM, "<builtin:std/network>", 490, 5));
+  ~~~
+  return 0
+}
+
+int tcp6() {
+  includeC ~~~
+    return sk_int_new((int)__sk__net_open(AF_INET6, SOCK_STREAM, "<builtin:std/network>", 498, 5));
+  ~~~
+  return 0
+}
+
+int udp() {
+  includeC ~~~
+    return sk_int_new((int)__sk__net_open(AF_INET, SOCK_DGRAM, "<builtin:std/network>", 506, 5));
+  ~~~
+  return 0
+}
+
+int udp6() {
+  includeC ~~~
+    return sk_int_new((int)__sk__net_open(AF_INET6, SOCK_DGRAM, "<builtin:std/network>", 514, 5));
+  ~~~
+  return 0
+}
+
+void close(int fd) {
+  includeC ~~~
+    if (fd.value >= 0) SK_CLOSE_SOCK((sk_sock_t)fd.value);
+  ~~~
+}
+
+/* ============================
+   Client
+   ============================ */
+
+// Создаёт сокет, перебирает адреса DNS, возвращает подключённый fd.
+// timeoutMs = 0 — блокирующий connect.
+int connect(string host, int port, int timeoutMs = 0) {
+  includeC ~~~
+    if (host.__is_null || host.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Host cannot be null.", "<builtin:std/network>", 530, 5);
+    }
+    if (port.value <= 0 || port.value > 65535) {
+        __sk__net_throw(SK_NET_E_ADDR, "Port must be in 1..65535.", "<builtin:std/network>", 533, 5);
+    }
+    __sk__net_init("<builtin:std/network>", 536, 5);
+    int e = 0;
+    sk_sock_t s = __sk__net_dial(host.value, port.value, timeoutMs.value, &e);
+    if (s == SK_BAD_SOCK) {
+        if (e == -1) __sk__net_throw(SK_NET_E_ADDR, "Cannot resolve host.", "<builtin:std/network>", 540, 5);
+        __sk__net_throw_at(SK_NET_E_CONN, "Cannot connect.", e, "<builtin:std/network>", 541, 5);
+    }
+    return sk_int_new((int)s);
+  ~~~
+  return 0
+}
+
+/* ============================
+   Server
+   ============================ */
+
+// host = "" или "0.0.0.0" — все интерфейсы.
+void bind(int fd, string host, int port) {
+  includeC ~~~
+    if (host.__is_null) {
+        __sk__net_throw(SK_NET_E_NULL, "Host cannot be null.", "<builtin:std/network>", 555, 5);
+    }
+    if (port.value <= 0 || port.value > 65535) {
+        __sk__net_throw(SK_NET_E_ADDR, "Port must be in 1..65535.", "<builtin:std/network>", 558, 5);
+    }
+    __sk__net_bind((sk_sock_t)fd.value, host.value, port.value, "<builtin:std/network>", 561, 5);
+  ~~~
+}
+
+void listen(int fd, int backlog = 128) {
+  includeC ~~~
+    int b = backlog.value > 0 ? backlog.value : 128;
+    if (listen((sk_sock_t)fd.value, b) != 0) {
+        __sk__net_throw_code(SK_NET_E_SOCK, "Listen failed.", "<builtin:std/network>", 570, 5);
+    }
+  ~~~
+}
+
+int accept(int fd) {
+  includeC ~~~
+    struct sockaddr_storage peer;
+    socklen_t plen = (socklen_t)sizeof(peer);
+    sk_sock_t c = accept((sk_sock_t)fd.value, (struct sockaddr*)&peer, &plen);
+    if (c == SK_BAD_SOCK) {
+        __sk__net_throw_code(SK_NET_E_CONN, "Accept failed.", "<builtin:std/network>", 582, 5);
+    }
+    return sk_int_new((int)c);
+  ~~~
+  return 0
+}
+
+/* ============================
+   Transfer
+   ============================ */
+
+// Один вызов send: возвращает число реально отправленных байт.
+int send(int fd, string data) {
+  includeC ~~~
+    if (data.__is_null || data.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Data cannot be null.", "<builtin:std/network>", 596, 5);
+    }
+    int n = (int)send((sk_sock_t)fd.value, data.value, (int)strlen(data.value), 0);
+    if (n < 0) {
+        __sk__net_throw_code(SK_NET_E_XFER, "Send failed.", "<builtin:std/network>", 600, 5);
+    }
+    return sk_int_new(n);
+  ~~~
+  return 0
+}
+
+// Крутит цикл, пока не уйдёт всё.
+int sendAll(int fd, string data) {
+  includeC ~~~
+    if (data.__is_null || data.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Data cannot be null.", "<builtin:std/network>", 612, 5);
+    }
+    int n = __sk__net_send_all((sk_sock_t)fd.value, data.value, strlen(data.value),
+                               "<builtin:std/network>", 615, 5);
+    return sk_int_new(n);
+  ~~~
+  return 0
+}
+
+// Текстовый приём. Для бинарных данных — recvBytes.
+string recv(int fd, int max = 4096) {
+  includeC ~~~
+    int n = 0;
+    char* buf = __sk__net_recv((sk_sock_t)fd.value, max.value, &n, "<builtin:std/network>", 627, 5);
+    return sk_string_new_take(buf);
+  ~~~
+  return ""
+}
+
+// Читает до закрытия соединения.peer'ом.
+string recvAll(int fd) {
+  includeC ~~~
+    size_t n = 0;
+    char* buf = __sk__net_recv_all((sk_sock_t)fd.value, &n, "<builtin:std/network>", 637, 5);
+    return sk_string_new_take(buf);
+  ~~~
+  return ""
+}
+
+// Строка без завершающих CR/LF.
+string recvLine(int fd, int max = 65536) {
+  includeC ~~~
+    size_t n = 0;
+    char* buf = __sk__net_recv_line((sk_sock_t)fd.value, max.value, &n, "<builtin:std/network>", 647, 5);
+    return sk_string_new_take(buf);
+  ~~~
+  return ""
+}
+
+// Бинарно-безопасный приём.
+arr[char] recvBytes(int fd, int max = 4096) {
+  includeC ~~~
+    int n = 0;
+    char* buf = __sk__net_recv((sk_sock_t)fd.value, max.value, &n, "<builtin:std/network>", 657, 5);
+    sk_array* a = sk_array_new(sizeof(sk_char), 7);
+    if (n > 0) {
+        a->data = buf;
+        a->length = n;
+        a->capacity = n;
+    } else {
+        free(buf);
+    }
+    return sk_arr_new(a);
+  ~~~
+  return []
+}
+
+/* ============================
+   UDP
+   ============================ */
+
+int sendTo(int fd, string host, int port, string data) {
+  includeC ~~~
+    if (host.__is_null || host.value == NULL || data.__is_null || data.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Host or data cannot be null.", "<builtin:std/network>", 678, 5);
+    }
+    struct addrinfo* list = NULL;
+    if (__sk__net_getaddr(host.value, port.value, SOCK_DGRAM, 0, &list) != 0 || list == NULL) {
+        if (list) freeaddrinfo(list);
+        __sk__net_throw(SK_NET_E_ADDR, "Cannot resolve host.", "<builtin:std/network>", 683, 5);
+    }
+    int sent = -1, last = 0;
+    for (struct addrinfo* ai = list; ai != NULL; ai = ai->ai_next) {
+        sent = (int)sendto((sk_sock_t)fd.value, data.value, (int)strlen(data.value), 0,
+                           ai->ai_addr, (int)ai->ai_addrlen);
+        if (sent >= 0) break;
+        last = __sk__net_errno();
+    }
+    freeaddrinfo(list);
+    if (sent < 0) {
+        __sk__net_throw_at(SK_NET_E_XFER, "Sendto failed.", last, "<builtin:std/network>", 694, 5);
+    }
+    return sk_int_new(sent);
+  ~~~
+  return 0
+}
+
+// {data: string, host: string, port: int}
+dict recvFrom(int fd, int max = 65536) {
+  includeC ~~~
+    int cap = max.value > 0 ? max.value : 65536;
+    char* buf = malloc((size_t)cap + 1);
+    if (!buf) __sk__net_throw(SK_NET_E_XFER, "Out of memory.", "<builtin:std/network>", 706, 5);
+
+    struct sockaddr_storage from;
+    socklen_t flen = (socklen_t)sizeof(from);
+    int n;
+    for (;;) {
+        n = (int)recvfrom((sk_sock_t)fd.value, buf, cap, 0, (struct sockaddr*)&from, &flen);
+        if (n < 0 && __sk__net_is_intr(__sk__net_errno())) continue;
+        break;
+    }
+    if (n < 0) {
+        int e = __sk__net_errno();
+        free(buf);
+        if (__sk__net_is_timeout(e))
+            __sk__net_throw_at(SK_NET_E_TIME, "Recvfrom timed out.", e, "<builtin:std/network>", 720, 5);
+        __sk__net_throw_at(SK_NET_E_XFER, "Recvfrom failed.", e, "<builtin:std/network>", 721, 5);
+    }
+    buf[n] = '\0';
+
+    char host[128];
+    __sk__net_ntop((struct sockaddr*)&from, host, sizeof(host));
+    int port = 0;
+    if (from.ss_family == AF_INET) port = ntohs(((struct sockaddr_in*)&from)->sin_port);
+    else if (from.ss_family == AF_INET6) port = ntohs(((struct sockaddr_in6*)&from)->sin6_port);
+
+    sk_dict* d = sk_dict_new();
+    sk_dict_set(d, SK_LITERAL("data"), any_string_take(sk_string_new_take(buf)));
+    sk_dict_set(d, SK_LITERAL("host"), any_string(SK_LITERAL(host)));
+    sk_dict_set(d, SK_LITERAL("port"), any_int(sk_int_new(port)));
+    return sk_dict_ref_new(d);
+  ~~~
+  return {}
+}
+
+/* ============================
+   Options
+   ============================ */
+
+// ms = 0 — без таймаута. Действует на recv и send.
+void setTimeout(int fd, int ms) {
+  includeC ~~~
+    __sk__net_timeout((sk_sock_t)fd.value, ms.value, "<builtin:std/network>", 748, 5);
+  ~~~
+}
+
+void setNoDelay(int fd, bool on) {
+  includeC ~~~
+    int v = on.value ? 1 : 0;
+    if (setsockopt((sk_sock_t)fd.value, IPPROTO_TCP, TCP_NODELAY, (const char*)&v, sizeof(v)) != 0) {
+        __sk__net_throw_code(SK_NET_E_SOCK, "Cannot set TCP_NODELAY.", "<builtin:std/network>", 756, 5);
+    }
+  ~~~
+}
+
+void setReuseAddr(int fd, bool on) {
+  includeC ~~~
+    int v = on.value ? 1 : 0;
+    if (setsockopt((sk_sock_t)fd.value, SOL_SOCKET, SO_REUSEADDR, (const char*)&v, sizeof(v)) != 0) {
+        __sk__net_throw_code(SK_NET_E_SOCK, "Cannot set SO_REUSEADDR.", "<builtin:std/network>", 765, 5);
+    }
+  ~~~
+}
+
+// true — есть данные для чтения; false — таймаут. ms < 0 — ждать бесконечно.
+bool waitReadable(int fd, int ms) {
+  includeC ~~~
+    fd_set rset;
+    FD_ZERO(&rset);
+    FD_SET((sk_sock_t)fd.value, &rset);
+    struct timeval tv;
+    tv.tv_sec = ms.value / 1000;
+    tv.tv_usec = (ms.value % 1000) * 1000;
+    struct timeval* ptv = (ms.value < 0) ? NULL : &tv;
+    int rc = select((int)fd.value + 1, &rset, NULL, NULL, ptv);
+    if (rc < 0) {
+        __sk__net_throw_code(SK_NET_E_SOCK, "Select failed.", "<builtin:std/network>", 782, 5);
+    }
+    return sk_bool_new(rc > 0);
+  ~~~
+  return false
+}
+
+/* ============================
+   Info
+   ============================ */
+
+string peerName(int fd) {
+  includeC ~~~
+    char host[128];
+    int port = 0;
+    __sk__net_addr_of((sk_sock_t)fd.value, 1, host, sizeof(host), &port, "<builtin:std/network>", 795, 5);
+    return sk_string_new(host);
+  ~~~
+  return ""
+}
+
+int peerPort(int fd) {
+  includeC ~~~
+    char host[128];
+    int port = 0;
+    __sk__net_addr_of((sk_sock_t)fd.value, 1, host, sizeof(host), &port, "<builtin:std/network>", 805, 5);
+    return sk_int_new(port);
+  ~~~
+  return 0
+}
+
+string localName(int fd) {
+  includeC ~~~
+    char host[128];
+    int port = 0;
+    __sk__net_addr_of((sk_sock_t)fd.value, 0, host, sizeof(host), &port, "<builtin:std/network>", 815, 5);
+    return sk_string_new(host);
+  ~~~
+  return ""
+}
+
+int localPort(int fd) {
+  includeC ~~~
+    char host[128];
+    int port = 0;
+    __sk__net_addr_of((sk_sock_t)fd.value, 0, host, sizeof(host), &port, "<builtin:std/network>", 825, 5);
+    return sk_int_new(port);
+  ~~~
+  return 0
+}
+
+bool isConnected(int fd) {
+  includeC ~~~
+    struct sockaddr_storage ss;
+    socklen_t slen = (socklen_t)sizeof(ss);
+    return sk_bool_new(getpeername((sk_sock_t)fd.value, (struct sockaddr*)&ss, &slen) == 0);
+  ~~~
+  return false
+}
+
+/* ============================
+   DNS
+   ============================ */
+
+string resolve(string host) {
+  includeC ~~~
+    if (host.__is_null || host.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Host cannot be null.", "<builtin:std/network>", 847, 5);
+    }
+    __sk__net_init("<builtin:std/network>", 850, 5);
+    struct addrinfo* list = NULL;
+    if (__sk__net_getaddr(host.value, 0, SOCK_STREAM, 0, &list) != 0 || list == NULL) {
+        if (list) freeaddrinfo(list);
+        __sk__net_throw(SK_NET_E_ADDR, "Cannot resolve host.", "<builtin:std/network>", 854, 5);
+    }
+    char ip[128];
+    __sk__net_ntop(list->ai_addr, ip, sizeof(ip));
+    freeaddrinfo(list);
+    return sk_string_new(ip);
+  ~~~
+  return ""
+}
+
+arr[string] resolveAll(string host) {
+  includeC ~~~
+    if (host.__is_null || host.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Host cannot be null.", "<builtin:std/network>", 867, 5);
+    }
+    __sk__net_init("<builtin:std/network>", 870, 5);
+    struct addrinfo* list = NULL;
+    if (__sk__net_getaddr(host.value, 0, SOCK_STREAM, 0, &list) != 0 || list == NULL) {
+        if (list) freeaddrinfo(list);
+        __sk__net_throw(SK_NET_E_ADDR, "Cannot resolve host.", "<builtin:std/network>", 874, 5);
+    }
+    sk_array* a = sk_array_new(sizeof(sk_string), 1);
+    for (struct addrinfo* ai = list; ai != NULL; ai = ai->ai_next) {
+        char ip[128];
+        __sk__net_ntop(ai->ai_addr, ip, sizeof(ip));
+        if (ip[0] == '\0') continue;
+        sk_string s = sk_string_new(ip);
+        sk_array_push(a, &s);
+    }
+    freeaddrinfo(list);
+    return sk_arr_new(a);
+  ~~~
+  return []
+}
+
+/* ============================
+   HTTP/1.1 (без TLS)
+   ============================ */
+
+// {status: int, body: string, headers: dict}
+// Ключи headers — в нижнем регистре. Connection: close, chunked поддержан.
+dict request(string method, string url, string body, dict headers, int timeoutMs = 10000) {
+  includeC ~~~
+    if (method.__is_null || method.value == NULL || url.__is_null || url.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "Method or URL cannot be null.", "<builtin:std/network>", 897, 5);
+    }
+    const char* b = (body.__is_null || body.value == NULL) ? NULL : body.value;
+    size_t blen = b ? strlen(b) : 0;
+    sk_dict* h = headers.__is_null ? NULL : headers.value;
+    sk_dict* r = __sk__net_http(method.value, url.value, b, blen, h, timeoutMs.value,
+                                "<builtin:std/network>", 903, 5);
+    return sk_dict_ref_new(r);
+  ~~~
+  return {}
+}
+
+dict httpGet(string url, int timeoutMs = 10000) {
+  includeC ~~~
+    if (url.__is_null || url.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "URL cannot be null.", "<builtin:std/network>", 914, 5);
+    }
+    sk_dict* r = __sk__net_http("GET", url.value, NULL, 0, NULL, timeoutMs.value,
+                                "<builtin:std/network>", 917, 5);
+    return sk_dict_ref_new(r);
+  ~~~
+  return {}
+}
+
+dict httpPost(string url, string body, string contentType = "application/json", int timeoutMs = 10000) {
+  includeC ~~~
+    if (url.__is_null || url.value == NULL) {
+        __sk__net_throw(SK_NET_E_NULL, "URL cannot be null.", "<builtin:std/network>", 927, 5);
+    }
+    const char* b = (body.__is_null || body.value == NULL) ? NULL : body.value;
+    size_t blen = b ? strlen(b) : 0;
+    sk_dict* h = sk_dict_new();
+    if (!contentType.__is_null && contentType.value) {
+        sk_dict_set(h, SK_LITERAL("Content-Type"), any_string(contentType));
+    }
+    sk_dict* r = __sk__net_http("POST", url.value, b, blen, h, timeoutMs.value,
+                                "<builtin:std/network>", 936, 5);
+    sk_dict_deep_free(h);
+    return sk_dict_ref_new(r);
+  ~~~
+  return {}
+}
