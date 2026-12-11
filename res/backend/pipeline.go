@@ -51,6 +51,7 @@ func (p *Pipeline) Process() *IRProgram {
 		p.IR.GlobalIncludeC += code + "\n\n"
 		p.IR.InlineC += code + "\n\n"
 	}
+
 	p.analyzeAllCFunctions()
 
 	for _, g := range p.Program.GlobalVars {
@@ -88,9 +89,12 @@ func (p *Pipeline) Process() *IRProgram {
 		p.processFunction(fn)
 	}
 
+	// Владение .sk-функций доводим до фикспойнта: импорт может быть
+	// обработан позже вызывающего, и порядок обхода не должен влиять.
+	p.resolveSkOwnership()
+
 	gc := NewGCAnalyzer(p.Program)
 	gc.Analyze(p.IR)
-
 	return p.IR
 }
 
@@ -557,53 +561,33 @@ func (p *Pipeline) computeReturnsOwned(fn *IRFunction) bool {
 		return false
 	}
 
-	// Реальный возврат может быть в includeC (Sk-фолбэк — мёртвый код).
-	if skReturnTypeToC(fn.ReturnType) != "" {
-		for _, ins := range fn.Instructions {
-			if ins.Op == OpInlineC && p.cBodyReturnsOwned(ins.Arg1) {
-				return true
-			}
-		}
+	paramNames := make(map[string]bool, len(fn.Params))
+	params := make([]string, 0, len(fn.Params))
+	for _, param := range fn.Params {
+		paramNames[param.Name] = true
+		params = append(params, param.Name)
 	}
 
+	// Реальный возврат может быть в includeC — анализируем C-тело.
 	for _, ins := range fn.Instructions {
-		if ins.Op == OpInlineC && ins.Arg1 != "" && p.cBodyReturnsOwned(ins.Arg1) {
+		if ins.Op == OpInlineC && p.cBodyReturnsOwnedWithParams(ins.Arg1, params) {
 			return true
 		}
 	}
 
-	// Собираем имена параметров
-	paramNames := make(map[string]bool)
-	for _, param := range fn.Params {
-		paramNames[param.Name] = true
-	}
-
-	// Собираем имена глобалов
-	globalNames := make(map[string]bool)
+	globalNames := make(map[string]bool, len(p.IR.Globals))
 	for _, g := range p.IR.Globals {
 		globalNames[g.Name] = true
 	}
 
-	// Ищем все OpRet
 	for _, ins := range fn.Instructions {
 		if ins.Op != OpRet || ins.Arg1 == "" {
 			continue
 		}
-
 		retVar := ins.Arg1
-
-		// Если возвращаемый параметр — borrowed
-		if paramNames[retVar] {
+		if paramNames[retVar] || globalNames[retVar] {
 			return false
 		}
-
-		// Если возвращаемый глобал — borrowed
-		if globalNames[retVar] {
-			return false
-		}
-
-		// Проверяем, была ли переменная аллоцирована внутри функции
-		allocated := false
 		for _, prevIns := range fn.Instructions {
 			if prevIns.Result != retVar {
 				continue
@@ -612,23 +596,14 @@ func (p *Pipeline) computeReturnsOwned(fn *IRFunction) bool {
 			case OpConstString, OpArrayNew, OpDictNew,
 				OpConcat, OpConcatCC, OpConcatCS, OpConcatSC, OpConcatAll,
 				OpCopy:
-				allocated = true
+				return true
 			case OpCall:
-				// Рекурсивно: если call возвращает owned — то и результат owned
 				if p.callReturnsOwned(prevIns.Arg1) {
-					allocated = true
+					return true
 				}
 			}
-			if allocated {
-				break
-			}
-		}
-
-		if allocated {
-			return true
 		}
 	}
-
 	return false
 }
 
@@ -1388,7 +1363,6 @@ func (p *Pipeline) processUnary(unary *front.UnaryExpr, irFn *IRFunction) IRValu
 		expr := p.processExpression(unary.Expr, irFn)
 		result := p.newTemp()
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: "bool", Name: result})
-
 		if exprType == "any" {
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op:         OpUnwrapAny,
@@ -1430,7 +1404,6 @@ func (p *Pipeline) processUnary(unary *front.UnaryExpr, irFn *IRFunction) IRValu
 		exprType := p.getExprType(unary.Expr, irFn)
 		expr := p.processExpression(unary.Expr, irFn)
 		result := p.newTemp()
-
 		if utils.IsUnionType(exprType) || exprType == "any" {
 			irFn.Locals = append(irFn.Locals, IRLocal{Type: "any", Name: result})
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
@@ -1441,13 +1414,11 @@ func (p *Pipeline) processUnary(unary *front.UnaryExpr, irFn *IRFunction) IRValu
 			})
 			return IRValue{Type: "any", Var: result}
 		}
-
 		resultType := exprType
 		if exprType == "char" {
 			resultType = "int"
 		}
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: resultType, Name: result})
-
 		irFn.Instructions = append(irFn.Instructions, IRInstruction{
 			Op:         OpNeg,
 			Result:     result,
@@ -1459,18 +1430,20 @@ func (p *Pipeline) processUnary(unary *front.UnaryExpr, irFn *IRFunction) IRValu
 
 	if unary.Op == "$" {
 		exprType := p.getExprType(unary.Expr, irFn)
+		// Выражение вычисляется всегда — побочный эффект вызова сохраняется.
 		expr := p.processExpression(unary.Expr, irFn)
 		result := p.newTemp()
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: "string", Name: result})
 
 		switch {
+		case exprType == "void" || exprType == "" || expr.Var == "":
+			// Значения нет (void-вызов, null-литерал) — строка "null".
+			irFn.Instructions = append(irFn.Instructions, IRInstruction{
+				Op: OpConstString, Result: result, Arg1: "null", ReturnType: "string",
+			})
 		case exprType == "string":
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
 				Op: OpAssign, Result: result, Arg1: expr.Var,
-			})
-		case exprType == "void":
-			irFn.Instructions = append(irFn.Instructions, IRInstruction{
-				Op: OpConstString, Result: result, Arg1: "null", ReturnType: "string",
 			})
 		case utils.IsArrayType(exprType):
 			irFn.Instructions = append(irFn.Instructions, IRInstruction{
@@ -1492,6 +1465,7 @@ func (p *Pipeline) processUnary(unary *front.UnaryExpr, irFn *IRFunction) IRValu
 		}
 		return IRValue{Type: "string", Var: result}
 	}
+
 	return IRValue{Type: "int", Var: p.zeroOf("int", irFn)}
 }
 
@@ -2788,9 +2762,20 @@ func (p *Pipeline) processDictLiteral(d *front.DictLiteral, irFn *IRFunction) IR
 // ============================================================================
 
 func (p *Pipeline) wrapToAny(t string, val IRValue, irFn *IRFunction) IRValue {
+	// void/неизвестный тип не имеет значения — упаковываем null.
+	if t == "void" || t == "" || val.Var == "" {
+		tmp := p.newTemp()
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: "any", Name: tmp})
+		irFn.Instructions = append(irFn.Instructions, IRInstruction{
+			Op: OpConstNull, Result: tmp, ReturnType: "any",
+		})
+		return IRValue{Type: "any", Var: tmp}
+	}
+
 	if t == "any" || utils.IsUnionType(t) {
 		return val
 	}
+
 	if t == "dict" {
 		copyVar := p.newTemp()
 		irFn.Locals = append(irFn.Locals, IRLocal{Type: "dict", Name: copyVar})
@@ -2804,6 +2789,7 @@ func (p *Pipeline) wrapToAny(t string, val IRValue, irFn *IRFunction) IRValue {
 		})
 		return IRValue{Type: "any", Var: tmp}
 	}
+
 	tmp := p.newTemp()
 	irFn.Locals = append(irFn.Locals, IRLocal{Type: "any", Name: tmp})
 	meta := t
@@ -2990,6 +2976,7 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 
 func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRValue {
 	debug.Debug("DEBUG: call.Receiver=%q, imports=%d\n", call.Receiver, len(p.Program.Imports))
+
 	isModuleCall := false
 	if call.Receiver != "" {
 		if _, isVar := irFn.VarTypes[call.Receiver]; !isVar {
@@ -3021,7 +3008,6 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 
 	if targetFunc := p.resolveFunction(call.Name, call.Receiver); targetFunc != nil && targetFunc.IsAsync {
 		if targetFunc.ReturnType == "void" {
-			// async void в expression-позиции — семантика уже поймала бы.
 			return IRValue{Type: "void", Var: ""}
 		}
 		tmp := p.newTemp()
@@ -3105,7 +3091,6 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 	}
 
 	targetFunc := p.resolveFunction(call.Name, call.Receiver)
-
 	argsStr := []string{}
 	if targetFunc != nil {
 		argIndex := 0
@@ -3137,7 +3122,6 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 				argsStr = append(argsStr, variadicArr)
 				break
 			}
-
 			var argExpr front.Node
 			if argIndex < len(args) {
 				argExpr = args[argIndex]
@@ -3162,12 +3146,26 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 			argsStr = append(argsStr, p.processExpression(arg, irFn).Var)
 		}
 	}
-
 	argsJoined := strings.Join(argsStr, ", ")
 
 	returnType := "int"
 	if targetFunc != nil {
 		returnType = targetFunc.ReturnType
+	}
+
+	// void не имеет значения: вызов уходит как statement, переменная не создаётся.
+	// Иначе codegen напечатает `void x;` и `x = f(...)`.
+	if returnType == "void" {
+		irFn.Instructions = append(irFn.Instructions, IRInstruction{
+			Op:         OpCall,
+			Arg1:       p.callCName(targetFunc, call.Name),
+			Arg2:       argsJoined,
+			ReturnType: "void",
+			Line:       call.GetLine(),
+			Column:     call.GetColumn(),
+			File:       irFn.File,
+		})
+		return IRValue{Type: "void", Var: ""}
 	}
 
 	result := p.newTemp()
@@ -3182,7 +3180,6 @@ func (p *Pipeline) processCallExpr(call *front.CallExpr, irFn *IRFunction) IRVal
 		Column:     call.GetColumn(),
 		File:       irFn.File,
 	})
-
 	return IRValue{Type: returnType, Var: result}
 }
 
@@ -4533,24 +4530,26 @@ func (p *Pipeline) crash(msg string, line, col int, file string) {
 	os.Exit(70)
 }
 
-func (p *Pipeline) analyzeAllCFunctions() {
-	code := p.IR.GlobalIncludeC
-	if code == "" {
-		return
-	}
-	fns := extractCFunctions(code)
-	// Фикспойнт: владение распространяется по цепочкам вызовов
-	// (__sk__json_parse -> __sk__json_parse_value -> __sk__json_parse_object),
-	// поэтому порядок не важен. Владение монотонно (false -> true) — сходится.
-	for changed := true; changed; {
-		changed = false
-		for _, fn := range fns {
-			owned := p.analyzeOwnership(fn)
-			if prev, ok := p.IR.CFunctionOwnership[fn.Name]; !ok || prev != owned {
-				p.IR.CFunctionOwnership[fn.Name] = owned
-				changed = true
+// ============================================================================
+// Владение: C-функции и Skorpion-функции.
+// Лексер C — cscan.go, анализ выражений/локальных — cownership.go.
+// Здесь только связка с IR.
+// ============================================================================
+
+// ownershipResolver — единый источник знания о владении для C-анализа.
+// Возвращает (владеет, известна ли функция). Различие важно: для известной
+// НЕвладеющей функции нельзя «пробрасывать» владение аргументов.
+func (p *Pipeline) ownershipResolver() cOwnershipResolver {
+	return func(name string) (bool, bool) {
+		if owned, ok := p.IR.CFunctionOwnership[name]; ok {
+			return owned, true
+		}
+		for i := range p.IR.Functions {
+			if p.IR.Functions[i].CName == name {
+				return p.IR.Functions[i].ReturnsOwned, true
 			}
 		}
+		return false, false
 	}
 }
 
@@ -4558,11 +4557,67 @@ func (p *Pipeline) analyzeOwnership(fn cFunction) bool {
 	if !isCHeapType(fn.ReturnType) {
 		return false
 	}
-	return p.cBodyReturnsOwned(fn.Body)
+	return cAnalyzeTokensOwnership(fn.Tokens, fn.Params, p.ownershipResolver())
 }
 
-// skReturnTypeToC — Skorpion-тип возвращаемого значения в C-тип
-// (для анализа inline C). Пустая строка = не heap.
+func (p *Pipeline) cBodyReturnsOwned(body string) bool {
+	return cAnalyzeBodyOwnership(body, nil, p.ownershipResolver())
+}
+
+func (p *Pipeline) cBodyReturnsOwnedWithParams(body string, params []string) bool {
+	return cAnalyzeBodyOwnership(body, params, p.ownershipResolver())
+}
+
+// analyzeAllCFunctions — монотонный фикспойнт (только false -> true).
+// Каждую функцию достаточно пересчитать до первого true, поэтому цикл
+// сходится за число итераций не больше длины цепочки вызовов.
+func (p *Pipeline) analyzeAllCFunctions() {
+	code := p.IR.GlobalIncludeC
+	if strings.TrimSpace(code) == "" {
+		return
+	}
+	fns := extractCFunctions(code)
+
+	// Все извлечённые C-функции обязаны попасть в карту, в том числе с false:
+	// иначе резолвер сочтёт функцию неизвестной и пробросит владение аргументов.
+	for _, fn := range fns {
+		if _, ok := p.IR.CFunctionOwnership[fn.Name]; !ok {
+			p.IR.CFunctionOwnership[fn.Name] = false
+		}
+	}
+
+	for changed := true; changed; {
+		changed = false
+		for _, fn := range fns {
+			if p.IR.CFunctionOwnership[fn.Name] {
+				continue
+			}
+			if p.analyzeOwnership(fn) {
+				p.IR.CFunctionOwnership[fn.Name] = true
+				changed = true
+			}
+		}
+	}
+}
+
+// resolveSkOwnership — тот же фикспойнт для .sk-функций после их обработки.
+func (p *Pipeline) resolveSkOwnership() {
+	for changed := true; changed; {
+		changed = false
+		for i := range p.IR.Functions {
+			if p.IR.Functions[i].ReturnsOwned {
+				continue
+			}
+			if p.computeReturnsOwned(&p.IR.Functions[i]) {
+				p.IR.Functions[i].ReturnsOwned = true
+				changed = true
+			}
+		}
+	}
+}
+
+// skReturnTypeToC — Skorpion-тип возвращаемого значения в C-тип.
+// Пустая строка = не heap. Сохранена без изменений.
 func skReturnTypeToC(t string) string {
 	if utils.IsArrayType(t) {
 		return "sk_arr"
@@ -4576,431 +4631,6 @@ func skReturnTypeToC(t string) string {
 		return "sk_any"
 	}
 	return ""
-}
-
-// cBodyReturnsOwned — возвращает ли C-тело владеющее значение:
-// прямой аллокатор в return, возврат владеющей локальной переменной
-// или возврат результата вызова владеющей функции.
-func (p *Pipeline) cBodyReturnsOwned(body string) bool {
-	owned := p.cOwnedLocals(body)
-	for _, expr := range extractCReturns(body) {
-		expr = strings.TrimSpace(expr)
-		if expr == "" {
-			continue
-		}
-		if containsAllocator(expr) {
-			return true
-		}
-		if owned[expr] {
-			return true
-		}
-		if p.cExprCallsOwnedFunc(expr) {
-			return true
-		}
-	}
-	return false
-}
-
-// cExprCallsOwnedFunc — expr вида "name(...)" и name владеющая функция.
-func (p *Pipeline) cExprCallsOwnedFunc(expr string) bool {
-	paren := strings.Index(expr, "(")
-	if paren <= 0 {
-		return false
-	}
-	name := strings.TrimSpace(expr[:paren])
-	if fields := strings.Fields(name); len(fields) > 0 {
-		name = fields[len(fields)-1]
-	}
-	if !isPlainCIdent(name) {
-		return false
-	}
-	owned, ok := p.IR.CFunctionOwnership[name]
-	return ok && owned
-}
-
-func isPlainCIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isIdentChar(s[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// cOwnedLocals — локальные переменные C-тела, владеющие heap-памятью.
-// Источники владения: аллокатор в инициализаторе, вызов владеющей функции,
-// присваивание от другой владеющей локальной (фикспойнт).
-func (p *Pipeline) cOwnedLocals(body string) map[string]bool {
-	owned := make(map[string]bool)
-	heapPrefixes := []string{
-		"sk_any ", "sk_string ", "sk_arr ", "sk_dict_ref ",
-		"sk_array* ", "sk_array *", "sk_dict* ", "sk_dict *", "char* ", "char *",
-	}
-	for _, t := range heapPrefixes {
-		idx := 0
-		for idx < len(body) {
-			pos := strings.Index(body[idx:], t)
-			if pos < 0 {
-				break
-			}
-			pos += idx
-			idx = pos + len(t)
-			if pos > 0 && isIdentChar(body[pos-1]) {
-				continue
-			}
-			rest := body[idx:]
-			eq := strings.Index(rest, "=")
-			semi := strings.Index(rest, ";")
-			if eq < 0 || semi < 0 || eq > semi {
-				continue
-			}
-			name := strings.TrimSpace(rest[:eq])
-			if !isPlainCIdent(name) {
-				continue
-			}
-			init := strings.TrimSpace(rest[eq+1 : semi])
-			if containsAllocator(init) || p.cExprCallsOwnedFunc(init) {
-				owned[name] = true
-			}
-		}
-	}
-	// Фикспойнт по простым присваиваниям: name = expr;
-	for changed := true; changed; {
-		changed = false
-		for _, line := range strings.Split(body, "\n") {
-			stmt := strings.TrimSpace(line)
-			if !strings.HasSuffix(stmt, ";") {
-				continue
-			}
-			stmt = strings.TrimSuffix(stmt, ";")
-			eq := strings.Index(stmt, "=")
-			if eq <= 0 {
-				continue
-			}
-			name := strings.TrimSpace(stmt[:eq])
-			if !isPlainCIdent(name) || owned[name] {
-				continue
-			}
-			init := strings.TrimSpace(stmt[eq+1:])
-			if containsAllocator(init) || p.cExprCallsOwnedFunc(init) || owned[init] {
-				owned[name] = true
-				changed = true
-			}
-		}
-	}
-	return owned
-}
-
-type cFunction struct {
-	Name       string
-	ReturnType string
-	Body       string
-}
-
-// extractCFunctions находит все определения C-функций в коде.
-// Формат: `<ret_type> <name>(<args>) { <body> }`
-func extractCFunctions(code string) []cFunction {
-	var result []cFunction
-	i := 0
-	for i < len(code) {
-		// Пропускаем пробелы/комментарии
-		i = skipCFiller(code, i)
-		if i >= len(code) {
-			break
-		}
-
-		// Пытаемся прочитать: <ret_type> <name> ( ... ) {
-		start := i
-		retType, name, argsEnd, ok := parseCFunctionHeader(code, i)
-		if !ok {
-			i = start + 1
-			continue
-		}
-
-		// Тело функции
-		bodyStart := argsEnd
-		bodyEnd, ok := findMatchingBrace(code, bodyStart)
-		if !ok {
-			i = bodyStart + 1
-			continue
-		}
-
-		body := code[bodyStart : bodyEnd+1]
-		result = append(result, cFunction{
-			Name:       name,
-			ReturnType: retType,
-			Body:       body,
-		})
-		i = bodyEnd + 1
-	}
-	return result
-}
-
-func parseCFunctionHeader(code string, i int) (retType, name string, afterArgs int, ok bool) {
-	// 1. Читаем всё до '(' — это «рет-тип + имя».
-	start := i
-	for i < len(code) {
-		if code[i] == '(' {
-			break
-		}
-		if code[i] == ';' || code[i] == '{' || code[i] == '}' || code[i] == '=' {
-			return "", "", 0, false
-		}
-		i++
-	}
-	if i >= len(code) {
-		return "", "", 0, false
-	}
-	head := code[start:i]
-	// 2. Имя — последний идентификатор перед '('.
-	j := len(head)
-	for j > 0 && isIdentChar(head[j-1]) {
-		j--
-	}
-	name = head[j:]
-	if name == "" {
-		return "", "", 0, false
-	}
-	retType = strings.TrimSpace(head[:j])
-	if retType == "" || isCKeyword(retType) {
-		return "", "", 0, false
-	}
-	// 3. Пропускаем аргументы до парной ')'.
-	depth := 0
-	for i < len(code) {
-		if code[i] == '(' {
-			depth++
-		} else if code[i] == ')' {
-			depth--
-			if depth == 0 {
-				i++
-				break
-			}
-		}
-		i++
-	}
-	// 4. Дальше должен идти '{'.
-	i = skipCFiller(code, i)
-	if i >= len(code) || code[i] != '{' {
-		return "", "", 0, false
-	}
-	return retType, name, i, true
-}
-
-// findMatchingBrace находит закрывающую `}` для `{` в позиции `start`.
-func findMatchingBrace(code string, start int) (int, bool) {
-	if start >= len(code) || code[start] != '{' {
-		return 0, false
-	}
-	depth := 0
-	for i := start; i < len(code); i++ {
-		if code[i] == '{' {
-			depth++
-		} else if code[i] == '}' {
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return 0, false
-}
-
-// skipCFiller пропускает пробелы, комментарии, строки.
-func skipCFiller(code string, i int) int {
-	for i < len(code) {
-		if code[i] == ' ' || code[i] == '\t' || code[i] == '\n' || code[i] == '\r' {
-			i++
-			continue
-		}
-		if i+1 < len(code) && code[i] == '/' && code[i+1] == '/' {
-			for i < len(code) && code[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if i+1 < len(code) && code[i] == '/' && code[i+1] == '*' {
-			i += 2
-			for i+1 < len(code) && !(code[i] == '*' && code[i+1] == '/') {
-				i++
-			}
-			i += 2
-			continue
-		}
-		if code[i] == '"' || code[i] == '\'' {
-			quote := code[i]
-			i++
-			for i < len(code) && code[i] != quote {
-				if code[i] == '\\' && i+1 < len(code) {
-					i += 2
-				} else {
-					i++
-				}
-			}
-			i++
-			continue
-		}
-		break
-	}
-	return i
-}
-
-func isCKeyword(s string) bool {
-	keywords := map[string]bool{
-		"return": true, "if": true, "else": true, "for": true, "while": true,
-		"do": true, "switch": true, "case": true, "default": true, "break": true,
-		"continue": true, "goto": true, "sizeof": true, "typedef": true,
-		"struct": true, "union": true, "enum": true, "static": true, "extern": true,
-		"inline": true, "const": true, "volatile": true, "void": true,
-	}
-	return keywords[s]
-}
-
-func (p *Pipeline) ownedCLocals(body string) map[string]bool {
-	owned := make(map[string]bool)
-	for _, t := range []string{"sk_any", "sk_string", "sk_arr", "sk_dict_ref"} {
-		prefix := t + " "
-		idx := 0
-		for idx < len(body) {
-			pos := strings.Index(body[idx:], prefix)
-			if pos < 0 {
-				break
-			}
-			pos += idx
-			idx = pos + len(prefix)
-			if pos > 0 && isIdentChar(body[pos-1]) {
-				continue
-			}
-			rest := body[idx:]
-			eq := strings.Index(rest, "=")
-			semi := strings.Index(rest, ";")
-			if eq < 0 || semi < 0 || eq > semi {
-				continue
-			}
-			name := strings.TrimSpace(rest[:eq])
-			if !isPlainIdent(name) {
-				continue
-			}
-			init := strings.TrimSpace(rest[eq+1 : semi])
-			if containsAllocator(init) || p.initCallsOwned(init) {
-				owned[name] = true
-			}
-		}
-	}
-	return owned
-}
-
-func (p *Pipeline) initCallsOwned(init string) bool {
-	paren := strings.Index(init, "(")
-	if paren <= 0 {
-		return false
-	}
-	name := strings.TrimSpace(init[:paren])
-	if !isPlainIdent(name) {
-		return false
-	}
-	return p.callReturnsOwned(name)
-}
-
-func isPlainIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isIdentChar(s[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func isCHeapType(cType string) bool {
-	t := strings.TrimSpace(cType)
-	t = strings.TrimPrefix(t, "static")
-	t = strings.TrimSpace(t)
-	t = strings.ReplaceAll(t, "*", "")
-	t = strings.ReplaceAll(t, "const ", "")
-	t = strings.TrimSpace(t)
-	return t == "sk_string" || t == "sk_arr" || t == "sk_dict_ref" || t == "sk_any"
-}
-
-// extractCReturns возвращает выражения из всех `return ...;` в C-коде.
-func extractCReturns(body string) []string {
-	var result []string
-	i := 0
-	for i < len(body) {
-		// Ищем "return"
-		idx := strings.Index(body[i:], "return")
-		if idx < 0 {
-			break
-		}
-		i += idx + len("return")
-
-		// Пропускаем пробелы
-		for i < len(body) && (body[i] == ' ' || body[i] == '\t' || body[i] == '\n' || body[i] == '\r') {
-			i++
-		}
-
-		// Читаем выражение до `;` (не учитывая `;` внутри строк/скобок)
-		exprStart := i
-		depth := 0
-		for i < len(body) {
-			ch := body[i]
-			if ch == '(' || ch == '[' || ch == '{' {
-				depth++
-			} else if ch == ')' || ch == ']' || ch == '}' {
-				depth--
-			} else if ch == ';' && depth == 0 {
-				break
-			} else if ch == '"' || ch == '\'' {
-				quote := ch
-				i++
-				for i < len(body) && body[i] != quote {
-					if body[i] == '\\' && i+1 < len(body) {
-						i += 2
-					} else {
-						i++
-					}
-				}
-			}
-			i++
-		}
-
-		expr := strings.TrimSpace(body[exprStart:i])
-		if expr != "" {
-			result = append(result, expr)
-		}
-		if i < len(body) {
-			i++ // пропускаем `;`
-		}
-	}
-	return result
-}
-
-// containsAllocator — содержит ли выражение вызов аллокатора.
-func containsAllocator(expr string) bool {
-	allocators := []string{
-		"malloc", "calloc", "realloc", "strdup",
-		"sk_string_new", "sk_string_new_take",
-		"sk_array_new", "sk_array_copy", "sk_array_deep_copy",
-		"sk_dict_new", "sk_dict_ref_new", "sk_dict_deep_copy",
-		"any_string", "any_arr", "any_dict",
-		"sk_int_to_string", "sk_float_to_string", "sk_double_to_string",
-		"sk_bool_to_string", "sk_array_to_string", "sk_string_concat",
-		"sk_char_to_string", "sk_char_add_char",
-		"sk_char_add_string", "sk_string_add_char",
-		"sk_range_new",
-	}
-	for _, a := range allocators {
-		// Ищем как вызов функции: `a(`
-		if strings.Contains(expr, a+"(") {
-			return true
-		}
-	}
-	return false
 }
 
 func (p *Pipeline) cNameOf(fn *front.Function) string {
