@@ -1,7 +1,6 @@
-# 2026.10.1 already here!
-Added support of new Skorpion version `2026.10-b01`
+# 2026.12-b01 already here!
 
-New keywords, new highlight!
+Not released...
 
 ---
 

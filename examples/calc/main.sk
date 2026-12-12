@@ -1,13 +1,23 @@
 use std/io
+use std/os
 use std/ref
 use std/strings &str
 
 new UnknownOp{} inherit Error
 
+void check(int c) {
+    if (c == null) {
+        io.sendln("Isn't number.")
+        os.exit(0)
+    }
+}
+
 void main(arr args) {
     try {
-        int first = ref.toIntStrict(str.trim(io.input("First number: ")))
-        int second = ref.toIntStrict(str.trim(io.input("Second number: ")))
+        int first = ref.toInt(str.trim(io.input("First number: ")))
+        check(first)
+        int second = ref.toInt(str.trim(io.input("Second number: ")))
+        check(second)
         string op = str.trim(io.input("Operation (+, -, *, /, ^): "))
         case (op) {
             "+" { io.sendln(first + second); },
@@ -27,7 +37,7 @@ void main(arr args) {
         io.sendln("Unknown operation.")
         return
     } catch {
-        io.sendln("Isn't number.")
+        io.sendln("Unknown Error.")
         return
     }
 }
