@@ -1097,9 +1097,10 @@ func (cg *CodeGenerator) writeTypes() {
 	cg.writeLine("    while (c) {")
 	cg.writeLine("        if (*c->ptr != NULL) {")
 	cg.writeLine("            switch (c->type) {")
-	cg.writeLine("                case 0: free(*c->ptr); break;")
-	cg.writeLine("                case 1: sk_array_free(*(sk_array**)c->ptr); break;")
+	cg.writeLine("                case 0: if (*c->ptr) { free(*c->ptr); *c->ptr = NULL; } break;")
+	cg.writeLine("                case 1: if (*(sk_array**)c->ptr) { sk_array_deep_free(*(sk_array**)c->ptr); *(sk_array**)c->ptr = NULL; } break;")
 	cg.writeLine("                case 2: sk_any_free((sk_any*)c->ptr); break;")
+	cg.writeLine("                case 3: if (*(sk_dict**)c->ptr) { sk_dict_deep_free(*(sk_dict**)c->ptr); *(sk_dict**)c->ptr = NULL; } break;")
 	cg.writeLine("            }")
 	cg.writeLine("            *c->ptr = NULL;")
 	cg.writeLine("        }")
@@ -1306,6 +1307,18 @@ func (cg *CodeGenerator) generateAsyncWrappers() {
 			cg.writeLine("    if (c->out) {")
 			cg.writeLine("        *c->out = __r;")
 			cg.writeLine("        atomic_store(&c->out->__is_null, __r.__is_null);")
+			cg.writeLine("    } else {")
+			// Fire-and-forget: освобожаем результат, который никто не заберёт
+			switch {
+			case fn.ReturnType == "string":
+				cg.writeLine("        if (__r.value) { free(__r.value); __r.value = NULL; }")
+			case utils.IsArrayType(fn.ReturnType) || fn.ReturnType == "arr":
+				cg.writeLine("        sk_array_deep_free(__r.value); __r.value = NULL;")
+			case fn.ReturnType == "dict":
+				cg.writeLine("        sk_dict_deep_free(__r.value); __r.value = NULL;")
+			case fn.ReturnType == "any" || utils.IsUnionType(fn.ReturnType):
+				cg.writeLine("        sk_any_deep_free(&__r);")
+			}
 			cg.writeLine("    }")
 		}
 		cg.writeLine("    free(c);")
@@ -1840,19 +1853,16 @@ func (cg *CodeGenerator) heapZeroInit(t string) string {
 }
 
 func (cg *CodeGenerator) freeOpForType(t, varName string) string {
-	if strings.Contains(t, "string") {
-		return fmt.Sprintf("free(%s.value)", varName)
+	if utils.IsArrayType(t) || t == "arr" {
+		return fmt.Sprintf("sk_array_deep_free(%s.value); %s.value = NULL;", varName, varName)
 	}
-	if strings.Contains(t, "dict") {
-		return fmt.Sprintf("sk_dict_deep_free(%s.value)", varName)
+	if t == "dict" {
+		return fmt.Sprintf("sk_dict_deep_free(%s.value); %s.value = NULL;", varName, varName)
 	}
-	if strings.Contains(t, "arr") {
-		return fmt.Sprintf("sk_array_deep_free(%s.value)", varName)
+	if t == "any" || utils.IsUnionType(t) {
+		return fmt.Sprintf("sk_any_deep_free(&%s);", varName)
 	}
-	if strings.Contains(t, "any") {
-		return fmt.Sprintf("sk_any_deep_free(&%s)", varName)
-	}
-	return fmt.Sprintf("free(%s.value)", varName)
+	return fmt.Sprintf("if (%s.value) { free(%s.value); %s.value = NULL; }", varName, varName, varName)
 }
 
 func (cg *CodeGenerator) generateDeferHelpers(fn *IRFunction) {

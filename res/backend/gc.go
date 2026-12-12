@@ -56,6 +56,9 @@ func (gc *GCAnalyzer) analyzeFunction(fn *IRFunction) {
 
 	owners, allocated := gc.findOwners(fn, variables)
 
+	// Регистрация должна опережать анализ жизней: она добавляет инструкции.
+	gc.registerTryOwners(fn, owners)
+
 	refVars := []string{}
 	for _, v := range variables {
 		if owners[v] {
@@ -876,6 +879,62 @@ func (gc *GCAnalyzer) insertFrees(fn *IRFunction, cfg *CFG, lifetimes map[string
 	gc.applyInsertions(fn, insertions, cyclicVars)
 }
 
+// registerTryOwners — страхует владеющие переменные, определённые внутри try.
+// При throw обычные free по концу жизни не выполняются (управление уходит
+// через longjmp), поэтому переменная регистрируется в cleanup-списке текущего
+// фрейма: sk_throw вызовет sk_try_cleanup для всех фреймов.
+//
+// Регистрируются только владельцы (owners): у moved-переменных payload уже
+// передан другому владельцу, и cleanup освободил бы его дважды.
+// Повторная регистрация безопасна: cleanup обнуляет указатель после free.
+func (gc *GCAnalyzer) registerTryOwners(fn *IRFunction, owners map[string]bool) {
+	kindOf := func(t string) string {
+		switch {
+		case t == "any" || utils.IsUnionType(t):
+			return "2"
+		case utils.IsArrayType(t) || t == "arr":
+			return "1"
+		case t == "dict":
+			return "3"
+		default:
+			return "0"
+		}
+	}
+	depth := 0
+	registered := make(map[string]bool)
+	out := make([]IRInstruction, 0, len(fn.Instructions)+8)
+	for _, ins := range fn.Instructions {
+		switch ins.Op {
+		case OpTryPush:
+			depth++
+		case OpTryPop:
+			if depth > 0 {
+				depth--
+			}
+		case OpTryRegister:
+			registered[ins.Arg1] = true
+		}
+		out = append(out, ins)
+		if depth == 0 || ins.Result == "" || registered[ins.Result] {
+			continue
+		}
+		if !owners[ins.Result] {
+			continue
+		}
+		t := gc.findVarSkType(fn, ins.Result)
+		if !gc.isHeapType(t) {
+			continue
+		}
+		registered[ins.Result] = true
+		out = append(out, IRInstruction{
+			Op:       OpTryRegister,
+			Arg1:     ins.Result,
+			Metadata: kindOf(t),
+		})
+	}
+	fn.Instructions = out
+}
+
 func lifetimesFallback(cfg *CFG, blockID int, fn *IRFunction) int {
 	if blockID >= 0 && blockID < len(cfg.Blocks) {
 		return cfg.Blocks[blockID].End
@@ -884,7 +943,18 @@ func lifetimesFallback(cfg *CFG, blockID int, fn *IRFunction) int {
 }
 
 func (gc *GCAnalyzer) findJoinPoint(fn *IRFunction, cfg *CFG, blockID int) int {
-	for i := cfg.Blocks[blockID].End + 1; i < len(fn.Instructions); i++ {
+	blk := cfg.Blocks[blockID]
+	for i := blk.End + 1; i < len(fn.Instructions); i++ {
+		// За throw управления нет: всё после него мертво, free туда ставить
+		// нельзя. Ставим в конец текущего блока, перед завершающим переходом.
+		if fn.Instructions[i].Op == OpThrow {
+			end := blk.End
+			if end > blk.Start &&
+				(fn.Instructions[end].Op == OpGoto || fn.Instructions[end].Op == OpIf) {
+				end--
+			}
+			return end
+		}
 		if fn.Instructions[i].Op == OpLabel {
 			blkID := cfg.LabelToBlk[fn.Instructions[i].Result]
 			if blkID >= 0 && len(cfg.Blocks[blkID].Predecessors) > 1 {
@@ -914,14 +984,34 @@ func (gc *GCAnalyzer) applyInsertions(fn *IRFunction, insertions []gcInsertion, 
 
 	newInstructions := []IRInstruction{}
 	for i, ins := range fn.Instructions {
-		if list, ok := insertAfter[i]; ok && ins.Op == OpRet {
-			for j := len(list) - 1; j >= 0; j-- {
-				newInstructions = gc.emitFree(newInstructions, fn, i, list[j].varName, cyclicVars, list[j].force)
+		isTerminator := ins.Op == OpIf || ins.Op == OpGoto || ins.Op == OpRet || ins.Op == OpThrow
+
+		// 1. Если текущая инструкция — терминатор, то free, назначенные на предыдущую
+		// инструкцию (i-1), надо вывести СЕЙЧАС (до терминатора), иначе они попадут
+		// в недостижимый код после goto/if/return.
+		if isTerminator && i > 0 {
+			if list, ok := insertAfter[i-1]; ok {
+				for j := len(list) - 1; j >= 0; j-- {
+					newInstructions = gc.emitFree(newInstructions, fn, i-1, list[j].varName, cyclicVars, list[j].force)
+				}
+				delete(insertAfter, i-1)
 			}
-			newInstructions = append(newInstructions, ins)
-			continue
 		}
+
+		// 2. Если свободные назначены на САМУ инструкцию-терминатор (например,
+		// переменная условия в OpIf), их тоже надо вывести ДО неё.
+		if isTerminator {
+			if list, ok := insertAfter[i]; ok {
+				for j := len(list) - 1; j >= 0; j-- {
+					newInstructions = gc.emitFree(newInstructions, fn, i, list[j].varName, cyclicVars, list[j].force)
+				}
+				delete(insertAfter, i)
+			}
+		}
+
 		newInstructions = append(newInstructions, ins)
+
+		// 3. Для обычных инструкций выводим free после них.
 		if list, ok := insertAfter[i]; ok {
 			for j := len(list) - 1; j >= 0; j-- {
 				newInstructions = gc.emitFree(newInstructions, fn, i, list[j].varName, cyclicVars, list[j].force)
@@ -948,9 +1038,6 @@ func (gc *GCAnalyzer) emitFree(out []IRInstruction, fn *IRFunction, i int, v str
 func (gc *GCAnalyzer) freeOpFor(skType string) Opcode {
 	if skType == "any" || utils.IsUnionType(skType) {
 		return OpFreeAny
-	}
-	if strings.Contains(skType, "string") {
-		return OpFreeString
 	}
 	if strings.Contains(skType, "dict") {
 		return OpFreeDict

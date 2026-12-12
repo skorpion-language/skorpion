@@ -2945,6 +2945,11 @@ func isUnderscoreIdent(node front.Node) bool {
 
 func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 	targetFunc := p.resolveFunction(call.Name, call.Receiver)
+	simpleName := call.Name
+	if strings.Contains(simpleName, ".") {
+		parts := strings.Split(simpleName, ".")
+		simpleName = parts[len(parts)-1]
+	}
 
 	if targetFunc != nil && targetFunc.IsAsync {
 		argsStr := p.collectAsyncArgs(call.Args, targetFunc.Params, irFn)
@@ -3015,18 +3020,18 @@ func (p *Pipeline) processCall(call *front.CallExpr, irFn *IRFunction) {
 	}
 	argsStr := strings.Join(args, ", ")
 
-	// Вызов в statement-позиции: результат никому не присваивается.
-	// Если функция возвращает heap-значение, им обязан кто-то владеть,
-	// иначе буфер теряется навсегда. Материализуем временную переменную —
-	// GC освободит её сразу после вызова (он же последнее использование).
-	result := ""
-	returnType := ""
+	// Определяем тип возврата
+	returnType := "int"
 	if targetFunc != nil {
 		returnType = targetFunc.ReturnType
-		if isSkHeapType(returnType) {
-			result = p.newTemp()
-			irFn.Locals = append(irFn.Locals, IRLocal{Type: returnType, Name: result})
-		}
+	}
+
+	// Если функция возвращает heap-значение, материализуем его во временную
+	// переменную — GC освободит после последнего использования (сразу после вызова).
+	result := ""
+	if isSkHeapType(returnType) {
+		result = p.newTemp()
+		irFn.Locals = append(irFn.Locals, IRLocal{Type: returnType, Name: result})
 	}
 
 	irFn.Instructions = append(irFn.Instructions, IRInstruction{
